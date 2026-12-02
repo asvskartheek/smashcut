@@ -1253,5 +1253,16 @@
   "Back 10 s (←) · 20 s (⇧←)": "Назад на 10 с (←) · 20 с (⇧←)",
   "Forward 10 s (→) · 20 s (⇧→)": "Вперёд на 10 с (→) · 20 с (⇧→)",
   "Playback speed — click for {next}× (right-click: normal)": "Скорость воспроизведения — нажмите для {next}× (правый клик: обычная)",
-  "Attach to the message": "Прикрепить к сообщению"
+  "Attach to the message": "Прикрепить к сообщению",
+  "Queued — sent when the agent finishes": "В очереди — уйдёт, когда агент закончит",
+  "Send it into the current step now": "Отправить в текущий шаг прямо сейчас",
+  "Send now": "Отправить сейчас",
+  "Enter — queued until the agent finishes": "Enter — в очередь, пока агент не закончит",
+  "The agent takes it into account at its next step, without stopping (⌘/Ctrl+Enter)": "Агент учтёт это на следующем шаге, не останавливаясь (⌘/Ctrl+Enter)",
+  "Interrupt & send": "Прервать и отправить",
+  "Stop the current step and continue from your message": "Остановить текущий шаг и продолжить с вашего сообщения",
+  "Queue a message (Enter) · send now ⌘Enter · stop Esc": "Сообщение в очередь (Enter) · сейчас ⌘Enter · стоп Esc",
+  "Stop the agent (Esc)": "Остановить агента (Esc)",
+  "Queue — sent when the agent finishes (Enter)": "В очередь — уйдёт, когда агент закончит (Enter)",
+  "Agent stopped": "Агент остановлен"
 }

@@ -111,9 +111,8 @@ export function followUp(taskId: string, prompt: string, images: string[] = [], 
   const t = tasks.get(taskId);
   if (!t) throw new Error('task not found');
   if (t.status === 'running' || t.status === 'queued') {
-    // agent is busy: deliver after the current run
+    // agent is busy: deliver after the current run (the chat shows it as a queued bubble until then)
     t.later = [...(t.later || []), { prompt, images }];
-    pushEvent(t, { kind: 'status', ...msg('message queued — it will be sent when the agent finishes the current step') });
     emitTask(t);
     return t;
   }
@@ -266,9 +265,28 @@ export function interruptTask(taskId: string, prompt: string, images: string[] =
   return t;
 }
 
-export function cancelTask(id: string) {
+/** a queued message (t.later[i]): drop it, or send it into the current step right away */
+export function dropQueued(taskId: string, i: number) {
+  const t = tasks.get(taskId);
+  if (!t?.later?.[i]) return t;
+  t.later.splice(i, 1);
+  emitTask(t);
+  return t;
+}
+export function sendQueuedNow(taskId: string, i: number) {
+  const t = tasks.get(taskId);
+  const m = t?.later?.[i];
+  if (!t || !m) return t;
+  t.later!.splice(i, 1);
+  return steerTask(taskId, m.prompt, m.images);
+}
+
+/** stop the agent; returns the messages that were queued for it (not sent — the chat gives them back to the user) */
+export function cancelTask(id: string): { prompt: string; images: string[] }[] {
   const t = tasks.get(id);
-  if (!t) return;
+  if (!t) return [];
+  const queued = (t.later || []).filter((m) => !m.steered);
+  t.later = [];
   const qi = queue.findIndex((q) => q.taskId === id);
   if (qi >= 0) queue.splice(qi, 1);
   if (t.pid && alive(t.pid)) {
@@ -284,6 +302,7 @@ export function cancelTask(id: string) {
   pushEvent(t, { kind: 'status', text: 'cancelled' });
   emitTask(t);
   releaseCaller(t);
+  return queued;
 }
 
 /** lead agents blocked in wait_subagents: idle, so they don't hold a slot (their sub-agents need it) */

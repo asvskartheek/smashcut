@@ -414,7 +414,33 @@ export const actions = {
   setChatEffort(effort: State['chatEffort']) { try { localStorage.setItem('chatEffort', effort); } catch {} setState({ chatEffort: effort }); },
   /** message for a working agent that does not stop it — it sees it at its next step */
   steer(taskId: string, prompt: string, images: string[] = []) { return api('POST', `/api/tasks/${taskId}/steer`, { prompt, images }); },
-  cancelTask(taskId: string) { return api('POST', `/api/tasks/${taskId}/cancel`); },
+  /**
+   * Stop the agent (Esc in the chat, the stop button). Shown as stopped at once; messages that were queued for it
+   * come back into the composer so nothing typed is lost.
+   */
+  async cancelTask(taskId: string) {
+    const restore = (texts: string[]) => {
+      const back = texts.map((x) => x.replace(/\n*\(Write your replies and summaries for the user in [^)]*\)\s*$/, '').trim()).filter(Boolean);
+      if (back.length) setState((s) => ({ chatDraft: [s.chatDraft.trim(), ...back].filter(Boolean).join('\n\n') }));
+    };
+    const local = (getState().tasks.find((x) => x.id === taskId)?.later || []).filter((m) => !m.steered).map((m) => m.prompt);
+    setState((s) => ({ tasks: s.tasks.map((x) => (x.id === taskId && (x.status === 'running' || x.status === 'queued') ? { ...x, status: 'cancelled', later: [], waiting: false } : x)) }));
+    const r = await api<{ queued?: string[] }>('POST', `/api/tasks/${taskId}/cancel`).catch(() => ({ queued: local }));
+    restore(r.queued?.length ? r.queued : local);
+  },
+  /** queue a message for a working agent: sent when it finishes (shown at once as a queued bubble) */
+  queueMessage(taskId: string, prompt: string) {
+    setState((s) => ({ tasks: s.tasks.map((x) => (x.id === taskId ? { ...x, later: [...(x.later || []), { prompt, images: [] }] } : x)) }));
+    return api('POST', `/api/tasks/${taskId}/message`, { prompt, lang: getLocale(), ...modelOpts(taskId) });
+  },
+  dropQueued(taskId: string, i: number) {
+    setState((s) => ({ tasks: s.tasks.map((x) => (x.id === taskId ? { ...x, later: (x.later || []).filter((_, k) => k !== i) } : x)) }));
+    return api('DELETE', `/api/tasks/${taskId}/later/${i}`);
+  },
+  sendQueuedNow(taskId: string, i: number) {
+    setState((s) => ({ tasks: s.tasks.map((x) => (x.id === taskId ? { ...x, later: (x.later || []).filter((_, k) => k !== i) } : x)) }));
+    return api('POST', `/api/tasks/${taskId}/later/${i}/now`);
+  },
   setView(v: View) { try { localStorage.setItem('view', v); } catch {} setState({ view: v }); },
   setTimelineOpen(open: boolean) { try { localStorage.setItem('tlopen', open ? '1' : '0'); } catch {} setState({ timelineOpen: open }); },
   /** select scenes: plain click = only this one (or clear if it was the only one), shift/cmd = toggle */

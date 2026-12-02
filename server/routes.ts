@@ -25,7 +25,7 @@ import { itemBefore, itemAfter, designEdit, exported } from './taste/signals.ts'
 import { getTask } from './agents/runner.ts';
 import { rateTask } from './agents/runner.ts';
 import { recordTaste, sceneTaste, tasteStatus, saveTasteProfile, distillTaste, forgetTaste } from './taste/memory.ts';
-import { startTask, followUp, cancelTask, listTasks, taskEvent, setFocus, interruptTask, steerTask, takeSteer, setTaskOptions, askUser, answerOf, answerQuestion, delegateTask, waitSubagents, children } from './agents/runner.ts';
+import { startTask, followUp, cancelTask, dropQueued, sendQueuedNow, listTasks, taskEvent, setFocus, interruptTask, steerTask, takeSteer, setTaskOptions, askUser, answerOf, answerQuestion, delegateTask, waitSubagents, children } from './agents/runner.ts';
 import { getScript, saveScript, patchScene, STAGES } from './script.ts';
 import { getDesign, saveDesign } from './design.ts';
 import { boardFrame } from './render/board.ts';
@@ -626,7 +626,10 @@ export async function registerRoutes(app: FastifyInstance) {
   app.put<{ Body: { profile: string } }>('/api/taste', async (req) => saveTasteProfile(String(req.body?.profile ?? '')));
   app.post('/api/taste/distill', async () => { const r = await distillTaste(true); return { ...tasteStatus(), distilled: r.events }; });
   app.delete('/api/taste', async () => forgetTaste());
-  app.post<{ Params: { id: string } }>('/api/tasks/:id/cancel', async (req) => { cancelTask(req.params.id); return { ok: true }; });
+  app.post<{ Params: { id: string } }>('/api/tasks/:id/cancel', async (req) => { const queued = cancelTask(req.params.id); return { ok: true, queued: queued.map((m) => m.prompt) }; });
+  // queued messages (sent when the agent finishes): remove one, or send it into the current step now
+  app.delete<{ Params: { id: string; i: string } }>('/api/tasks/:id/later/:i', async (req) => { dropQueued(req.params.id, Number(req.params.i)); return { ok: true }; });
+  app.post<{ Params: { id: string; i: string } }>('/api/tasks/:id/later/:i/now', async (req) => { sendQueuedNow(req.params.id, Number(req.params.i)); return { ok: true }; });
   app.get('/api/agents/check', async () => {
     const check = async (cmd: string) => { try { const r = await run(cmd, ['--version']); return r.code === 0 ? r.stdout.trim().split('\n')[0] : null; } catch { return null; } };
     return { claude: await check('claude'), codex: await check('codex') };
