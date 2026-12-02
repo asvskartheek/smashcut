@@ -449,6 +449,8 @@
   // render browser decode from a keyframe each time, buffer the whole file and eventually crash on long exports.
   // The element keeps its box, styles and animations; its media is unloaded (no decoder, no buffer).
   // drawImage / WebGL users read v.__studioFrame (an <img> of the current frame) after the 'seeked' event.
+  // identifies this page's decoder sessions on the editor (crypto, not Math.random: that one is seeded per clip)
+  const frameClient = (() => { const a = new Uint32Array(2); crypto.getRandomValues(a); return a[0].toString(36) + a[1].toString(36); })();
   function serverSrc(v) {
     const raw = v.__studioSrc || v.currentSrc || v.getAttribute('src') || (v.querySelector('source') || {}).src || '';
     try { const u = new URL(raw, location.href); return u.origin === location.origin && u.pathname.startsWith('/p/') ? u.pathname : null; } catch (e) { return null; }
@@ -469,7 +471,7 @@
     const dur = v.duration;
     if (v.loop && dur > 0 && isFinite(dur)) target = target % dur;
     if (v.__studioT === target && v.__studioFrame) return;
-    const url = '/api/render/vframe?src=' + encodeURIComponent(src) + '&t=' + target.toFixed(4) + '&w=' + studio.width + '&h=' + studio.height + '&r=' + studio.fps;
+    const url = '/api/render/vframe?src=' + encodeURIComponent(src) + '&t=' + target.toFixed(4) + '&w=' + studio.width + '&h=' + studio.height + '&r=' + studio.fps + '&c=' + frameClient;
     // fetched once into a blob: URL, so the poster swaps synchronously to an already-decoded image (a plain URL is
     // fetched again by the poster loader and could paint a frame late)
     const img = new Image();

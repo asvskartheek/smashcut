@@ -9,7 +9,7 @@
 //   --kill-browser N  SIGKILLs the render browser every N seconds during the export (crash recovery must cope)
 //   --restart-at S    kills the whole editor S seconds into the export, restarts it and lets the export resume
 // Needs the web UI built (npm run build:web). Exit code 0 only if the output passes every check.
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -42,7 +42,7 @@ function startServer() {
   server = spawn(process.execPath, ['--import', 'tsx', path.join(ROOT, 'server/index.ts'), projDir], {
     cwd: ROOT, env: { ...process.env, STUDIO_PORT: String(PORT), STUDIO_HOME: home, STUDIO_PROJECTS: path.join(tmp, 'projects') }, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  server.stdout.on('data', (d) => (serverLog += d));
+  server.stdout.on('data', (d) => { serverLog += d; for (const l of String(d).split('\n')) if (/\[profile\]|export:/.test(l)) log(l.trim()); });
   server.stderr.on('data', (d) => (serverLog += d));
 }
 async function waitServer() { for (let i = 0; i < 240; i++) { try { if ((await (await fetch(BASE + '/api/state')).json()).project) return; } catch {} await sleep(500); } throw new Error('server did not start'); }
@@ -183,15 +183,41 @@ try {
   const vid = pr.streams.find((s) => s.codec_type === 'video'), aud = pr.streams.find((s) => s.codec_type === 'audio');
   // every output frame: the footage patch (right middle, clear of titles) must carry the brightness of its source frame
   const W = 64, H = 36;
-  const raw = execFileSync('ffmpeg', ['-v', 'error', '-i', out, '-vf', `scale=${W}:${H}:flags=area`, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { maxBuffer: 1 << 30 });
-  const fsz = W * H * 1.5, nOut = Math.floor(raw.length / fsz), chFrames = Math.round(chapterLen * p.fps);
+  // the expected value is measured on the source file itself, not computed from the generator's formula: the
+  // footage encoder (ultrafast, ABR) leaves a few skip-block frames that repeat the previous frame's brightness
+  const fsz = W * H * 1.5, chFrames = Math.round(chapterLen * p.fps);
+  const patches = (file) => {
+    const r = execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-vf', `scale=${W}:${H}:flags=area`, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { maxBuffer: 2 ** 32 });
+    const v = [];
+    for (let k = 0; k < Math.floor(r.length / fsz); k++) {
+      let sum = 0, n = 0;
+      for (let y = 12; y < 26; y++) for (let x = 52; x < 62; x++) { sum += r[k * fsz + y * W + x]; n++; }
+      v.push(sum / n);
+    }
+    return v;
+  };
+  const srcPatches = Array.from({ length: CH }, (_, c) => patches(path.join(media, `chapter${c}.mp4`)));
+  const outPatches = patches(out), nOut = outPatches.length;
   let wrong = 0, black = 0; const wrongAt = [];
   for (let k = 0; k < nOut; k++) {
-    let sum = 0, n = 0;
-    for (let y = 12; y < 26; y++) for (let x = 52; x < 62; x++) { sum += raw[k * fsz + y * W + x]; n++; }
-    const got = sum / n, local = k % chFrames, want = 20 + ((local * 7) % 210);
+    const got = outPatches[k], local = k % chFrames, src = srcPatches[Math.min(CH - 1, Math.floor(k / chFrames))], want = +src[local].toFixed(1);
     if (got < 12) black++;
-    if (Math.abs(got - want) > 3.5) { wrong++; if (wrongAt.length < 10) wrongAt.push(`${k}: got ${got.toFixed(1)} want ${want}`); }
+    // the frame is identified by the nearest source frame around it (two lossy generations move a flat patch by a few
+    // levels at hard brightness cuts; the formula steps 7 levels per frame, so a neighbour is never that close)
+    let nearer = false;
+    for (let d = -2; d <= 2; d++) if (d && src[local + d] != null && Math.abs(src[local + d] - want) > 1 && Math.abs(got - src[local + d]) < Math.abs(got - want)) nearer = true;
+    if (nearer || Math.abs(got - want) > 8) { wrong++; if (wrongAt.length < 10) wrongAt.push(`${k}: got ${got.toFixed(1)} want ${want}`); }
+  }
+  // quality: SSIM of the footage area clear of every overlay (top-right quarter of the frame) against the source
+  // footage, every 10th frame — the loss of the whole decode → composite → capture → encode chain
+  let ssim = null;
+  {
+    const ins = [], cat = [];
+    for (let c = 0; c < CH; c++) { ins.push('-t', String(chapterLen), '-i', path.join(media, `chapter${c}.mp4`)); cat.push(`[${c + 1}:v]`); }
+    const crop = "crop=960:540:960:0,select='not(mod(n,10))'";
+    const r = spawnSync('ffmpeg', ['-v', 'info', '-nostats', '-i', out, ...ins, '-lavfi', `${cat.join('')}concat=n=${CH}:v=1:a=0,${crop}[ref];[0:v]${crop}[dist];[dist][ref]ssim`, '-f', 'null', '-'], { encoding: 'utf8', maxBuffer: 1 << 26 });
+    const m = /SSIM .*All:([0-9.]+)/.exec(r.stderr || '');
+    if (m) ssim = +m[1];
   }
   const expectFrames = Math.round(D * p.fps);
   const checks = {
@@ -201,7 +227,7 @@ try {
     notBlack: black === 0,
     exactFrames: wrong === 0,
   };
-  result = { ok: Object.values(checks).every(Boolean), checks, bench, seconds: D, frames: Number(vid?.nb_read_packets), expectFrames, black, wrongFrames: wrong, wrongAt,
+  result = { ok: Object.values(checks).every(Boolean), checks, bench, ssim, seconds: D, frames: Number(vid?.nb_read_packets), expectFrames, black, wrongFrames: wrong, wrongAt,
     wallSeconds: Math.round(wall), fps: +(expectFrames / wall).toFixed(2), browserKills: kills, restarted, peakSystemRssMB: Math.round(maxRss), file: out };
 } catch (e) {
   result = { ok: false, error: String(e?.message || e) };

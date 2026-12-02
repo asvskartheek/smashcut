@@ -16,7 +16,10 @@ import { bin } from '../bin.ts';
 interface Key { file: string; w: number; h: number; rate: number }
 interface Session extends Key {
   key: string;
+  /** source time of frame 0 of the pipe — always on the frame grid (k / rate) */
   t0: number;
+  /** the page (renderer) that opened the session: another page only takes it over once it sat idle */
+  owner: string;
   /** index of the next frame the pipe will give (frame k shows source time t0 + k / rate) */
   next: number;
   last: Buffer | null;
@@ -38,11 +41,16 @@ const sessions = new Set<Session>();
 
 const SOI = Buffer.from([0xff, 0xd8]), EOI = Buffer.from([0xff, 0xd9]);
 
-function spawnSession(k: Key, t0: number): Session {
+function spawnSession(k: Key, t: number, owner: string): Session {
+  // snap the start to the frame grid and seek a quarter frame early: seeking to t itself (a decimal string rounded
+  // up past the frame's pts) made ffmpeg's accurate seek drop that frame and the fps filter duplicate the next one
+  // into slot 0 — the export showed frame k+1 at time k. From a quarter frame early, frame 0 is the frame at t0.
+  const t0 = Math.round(t * k.rate) / k.rate;
+  const ss = Math.max(0, t0 - 0.25 / k.rate);
   const vf = `fps=${k.rate},scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic:out_range=full,format=yuvj420p`;
-  const proc = spawn(bin('ffmpeg'), ['-v', 'error', '-nostdin', '-threads', '2', '-ss', t0.toFixed(4), '-i', k.file, '-an', '-sn', '-dn', '-filter_threads', '1', '-vf', vf,
+  const proc = spawn(bin('ffmpeg'), ['-v', 'error', '-nostdin', '-threads', '2', '-ss', ss.toFixed(6), '-i', k.file, '-an', '-sn', '-dn', '-filter_threads', '1', '-vf', vf,
     '-f', 'image2pipe', '-c:v', 'mjpeg', '-threads', '1', '-q:v', '2', '-strict', 'unofficial', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  const s: Session = { ...k, key: keyOf(k), t0, next: 0, last: null, proc, buf: Buffer.alloc(0), frames: [], ended: false, waiter: null, lastUsed: Date.now(), chain: Promise.resolve() };
+  const s: Session = { ...k, key: keyOf(k), t0, owner, next: 0, last: null, proc, buf: Buffer.alloc(0), frames: [], ended: false, waiter: null, lastUsed: Date.now(), chain: Promise.resolve() };
   const wake = () => { const w = s.waiter; s.waiter = null; w?.(); };
   proc.stdout!.on('data', (d: Buffer) => {
     s.buf = s.buf.length ? Buffer.concat([s.buf, d]) : d;
@@ -88,7 +96,8 @@ function close(s: Session) {
 }
 
 /** frame of `file` showing source time t, as a JPEG no larger than w×h (aspect kept) */
-export function videoFrameAt(file: string, t: number, o: { w: number; h: number; rate: number }): Promise<Buffer> {
+export function videoFrameAt(file: string, t: number, o: { w: number; h: number; rate: number; owner?: string }): Promise<Buffer> {
+  const owner = o.owner || '';
   const k: Key = { file, w: Math.max(2, Math.round(o.w)), h: Math.max(2, Math.round(o.h)), rate: Math.max(1, Math.min(240, o.rate)) };
   const key = keyOf(k);
   t = Math.max(0, t);
@@ -99,6 +108,9 @@ export function videoFrameAt(file: string, t: number, o: { w: number; h: number;
     const idx = Math.round((t - s.t0) * k.rate);
     const gap = idx - s.next; // frames to read through; -1 = the frame it gave last
     if (gap < -1 || gap > SKIP_AHEAD_S * k.rate || (gap === -1 && !s.last)) continue;
+    // a session another page is still reading from is not taken over (it would be read past that page's position
+    // and the page would have to start a fresh decoder from the keyframe)
+    if (owner && s.owner && s.owner !== owner && Date.now() - s.lastUsed < 1500) continue;
     if (gap < bestGap) { best = s; bestGap = gap; }
   }
   const s = best || (() => {
@@ -106,9 +118,10 @@ export function videoFrameAt(file: string, t: number, o: { w: number; h: number;
       const lru = [...sessions].sort((a, b) => a.lastUsed - b.lastUsed)[0];
       close(lru);
     }
-    return spawnSession(k, t);
+    return spawnSession(k, t, owner);
   })();
   s.lastUsed = Date.now();
+  if (owner) s.owner = owner;
   // requests on one session run in order (two pages could ask for neighbouring frames at once)
   const run = s.chain.then(async () => {
     const idx = Math.max(0, Math.round((t - s.t0) * k.rate));

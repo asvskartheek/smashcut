@@ -13,6 +13,8 @@ const isImage = (f: string) => /\.(png|jpe?g|webp|gif|svg)$/i.test(f);
  */
 export interface RenderFrames { [itemId: string]: { src: string; fps: number; w: number; h: number } }
 export const renderSync = { enabled: false, waits: [] as Promise<unknown>[] };
+/** this renderer page's id for the editor's footage decoder sessions (each page reads its own sequential stream) */
+const frameClient = (() => { const a = new Uint32Array(2); crypto.getRandomValues(a); return a[0].toString(36) + a[1].toString(36); })();
 
 /** Layered preview: media, sandboxed <iframe> per clip, audio — all slaved to one clock, with transitions/effects/masks. */
 export function Player({ project, frames, renderMode }: { project: Project; frames?: RenderFrames; renderMode?: boolean }) {
@@ -181,7 +183,7 @@ function FrameSeqLayer({ item, seq }: { item: Item; seq?: RenderFrames[string] }
       const el = ref.current;
       if (!el || !isActive(item, t)) return;
       const local = t - item.start + item.in;
-      const src = `/api/render/vframe?src=${encodeURIComponent(seq.src)}&t=${Math.max(0, local).toFixed(4)}&w=${seq.w}&h=${seq.h}&r=${seq.fps}`;
+      const src = `/api/render/vframe?src=${encodeURIComponent(seq.src)}&t=${Math.max(0, local).toFixed(4)}&w=${seq.w}&h=${seq.h}&r=${seq.fps}&c=${frameClient}`;
       if (el.getAttribute('src') !== src) {
         el.setAttribute('src', src);
         renderSync.waits.push(el.decode().catch(() => {}));

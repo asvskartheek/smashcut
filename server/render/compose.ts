@@ -13,6 +13,7 @@ import { BASE_URL, getSettings } from '../config.ts';
 
 import { withPage, availableMemoryMB } from './browser.ts';
 import { renderMusic } from './music.ts';
+import { pickH264, h264Args, type H264Encoder } from './encoders.ts';
 
 
 const VISUAL = new Set(['video', 'graphics']);
@@ -235,7 +236,6 @@ export function resumeExport() {
   } catch { fs.rmSync(f, { force: true }); return null; }
 }
 
-const QUALITY = { high: 15, standard: 19, small: 26 } as const;
 /** longest export segment (seconds of output): one renderer page + one encoder each */
 const SEGMENT_S = 8;
 /** a segment is retried this many times in all (renderer crash, killed browser, hung frame) before the export fails */
@@ -244,6 +244,8 @@ const SEGMENT_ATTEMPTS = 5;
 const FRAME_TIMEOUT_MS = Number(process.env.STUDIO_FRAME_TIMEOUT_MS) || 180_000;
 /** below this much available memory, extra render pages wait for a running one to finish */
 const MIN_FREE_MB = 1200;
+const PROFILE = !!process.env.STUDIO_EXPORT_PROFILE;
+const prof = { seek: 0, grab: 0, write: 0, n: 0, bytes: 0 };
 
 export async function exportRange(o: ExportOptions & { from: number; to: number; name: string }, progress: (stage: string, p: number, params?: Record<string, string | number>) => void = () => {}, signal: { aborted: boolean; kill?: () => void; pages?: Set<{ close: () => Promise<void> }> } = { aborted: false }): Promise<string> {
   const store = cur();
@@ -275,7 +277,7 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
   const segs: [number, number][] = [];
   for (let a = 0; a < outFrames; a += segLen) segs.push([a, Math.min(outFrames, a + segLen)]);
   const pngIn = alphaOut || format === 'gif';
-  const workDir = store.p('.studio', 'cache', 'segments', sha1(JSON.stringify({ v: 3, from, to, N, alphaOut, format, q: o.quality, scale, p: JSON.stringify(p), design: fs.existsSync(store.p('design.json')) ? fs.readFileSync(store.p('design.json'), 'utf8') : '' })));
+  const workDir = store.p('.studio', 'cache', 'segments', sha1(JSON.stringify({ v: 4, from, to, N, alphaOut, format, q: o.quality, scale, p: JSON.stringify(p), design: fs.existsSync(store.p('design.json')) ? fs.readFileSync(store.p('design.json'), 'utf8') : '' })));
   fs.mkdirSync(workDir, { recursive: true });
   const timeOf = (j: number) => from + Math.floor(j / N) / fps + (N > 1 ? ((j % N) / N) * (shutter / fps) : 0);
   const segFile = (i: number) => path.join(workDir, `seg-${String(i).padStart(5, '0')}.mkv`);
@@ -290,7 +292,10 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
   // single-threaded with a short lookahead (~235 MB instead of ~550 MB at 1080p, still ~35 fps); others get a few threads
   const threads = String(Math.max(1, Math.floor(os.cpus().length / workers)));
   let segVf: string, segCodec: string[];
-  if (format === 'mp4') { segVf = `${v},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p${tags709}`; segCodec = ['-c:v', 'libx264', '-preset', o.quality === 'small' ? 'medium' : 'slow', '-crf', String(QUALITY[o.quality || 'standard']), '-profile:v', 'high', '-threads', '1', '-x264-params', 'rc-lookahead=10', ...tags]; }
+  // mp4: x264 veryfast or a hardware encoder (see encoders.ts); a hardware encoder that fails mid-export falls back to x264
+  let h264: H264Encoder = format === 'mp4' ? await pickH264() : 'x264';
+  const mp4Codec = () => [...h264Args(h264, o.quality || 'standard', { w: outW, h: outH, fps }), ...tags];
+  if (format === 'mp4') { segVf = `${v},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p${tags709}`; segCodec = mp4Codec(); }
   else if (format === 'prores') { segVf = `${v},scale=out_color_matrix=bt709:out_range=tv,format=${alphaOut ? 'yuva444p10le' : 'yuv422p10le'}${tags709}`; segCodec = ['-c:v', 'prores_ks', '-profile:v', alphaOut ? '4444' : '3', '-vendor', 'apl0', ...(alphaOut ? ['-alpha_bits', '16'] : []), '-threads', threads, ...tags]; }
   else if (format === 'webm') { segVf = `${v},scale=out_color_matrix=bt709:out_range=tv,format=${alphaOut ? 'yuva420p' : 'yuv420p'}${tags709}`; segCodec = ['-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', String(o.quality === 'small' ? 38 : o.quality === 'high' ? 24 : 30), '-row-mt', '1', '-deadline', 'good', '-cpu-used', '2', '-threads', threads, ...(alphaOut ? ['-auto-alt-ref', '0'] : []), ...tags]; }
   else { segVf = v; segCodec = ['-c:v', 'ffv1', '-threads', threads]; } // gif: lossless segments, the palette is built over the whole clip at the end
@@ -337,8 +342,13 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
         for (let j = a * N; j < b * N; j++) {
           check();
           arm();
+          const t0 = PROFILE ? performance.now() : 0;
           await seek(timeOf(j));
-          await enc.write(await grab(pngIn ? 'png' : 'jpeg'));
+          const t1 = PROFILE ? performance.now() : 0;
+          const img = await grab(pngIn ? 'png' : 'jpeg');
+          const t2 = PROFILE ? performance.now() : 0;
+          await enc.write(img);
+          if (PROFILE) { prof.seek += t1 - t0; prof.grab += t2 - t1; prof.write += performance.now() - t2; prof.n++; prof.bytes += img.length; if (prof.n % 300 === 0) console.log(`  [profile] ${prof.n} frames: seek ${(prof.seek / prof.n).toFixed(1)} ms, grab ${(prof.grab / prof.n).toFixed(1)} ms, write ${(prof.write / prof.n).toFixed(1)} ms, ${(prof.bytes / prof.n / 1024).toFixed(0)} KB/frame`); }
           rendered++; done++;
           if (done % 5 === 0) report();
         }
@@ -353,6 +363,10 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
       if (signal.aborted) throw new Error('cancelled'); // the page was closed by cancel
       if ((e as Error).message === 'cancelled' || failed || attempt >= SEGMENT_ATTEMPTS - 1) {
         throw new Error(`segment ${i + 1}/${segs.length} (${(from + a / fps).toFixed(1)}–${(from + b / fps).toFixed(1)} s) failed ${attempt + 1}×: ${hung ? 'a frame hung for ' + FRAME_TIMEOUT_MS / 1000 + ' s' : (e as Error).message}`);
+      }
+      if (format === 'mp4' && h264 !== 'x264' && /ffmpeg failed/.test((e as Error).message)) {
+        console.warn(`  export: ${h264} encoder failed, continuing on x264`);
+        h264 = 'x264'; segCodec = mp4Codec();
       }
       console.warn(`  export: segment ${i + 1}/${segs.length} failed (${hung ? 'hung frame' : String((e as Error).message).split('\n')[0]}), retrying (${attempt + 2}/${SEGMENT_ATTEMPTS})`);
       await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
