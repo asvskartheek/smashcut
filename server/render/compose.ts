@@ -60,7 +60,9 @@ async function makeManifest(from: number, to: number, opts: { transparent?: bool
 }
 
 /** open the renderer page for a manifest and run fn with a frame grabber */
-async function withRenderer<T>(manifestId: string, size: { width: number; height: number }, fn: (seek: (t: number) => Promise<void>, grab: (fmt: 'png' | 'jpeg') => Promise<Buffer>, errors: string[]) => Promise<T>, onPage?: (page: { close: () => Promise<void> }) => void): Promise<T> {
+async function withRenderer<T>(manifestId: string, size: { width: number; height: number }, fn: (seek: (t: number) => Promise<void>, grab: (fmt: 'png' | 'jpeg') => Promise<Buffer>, errors: string[]) => Promise<T>, onPage?: (page: { close: () => Promise<void> }) => void, o: { retries?: number } = {}): Promise<T> {
+  // retries: how often withPage may run fn again on a fresh page after a browser crash. An export passes 0 — it writes
+  // frames into an encoder as it goes and resumes after the last one itself; a silent re-run would write them twice.
   return withPage(size, async (page, errors) => {
     onPage?.(page); // lets an export cancel close the page mid-frame (heavy WebGL / motion-blur frames take seconds)
     await page.goto(`${BASE_URL}/render.html?m=${manifestId}&p=${cur().id}`, { waitUntil: 'load', timeout: 60000 });
@@ -71,7 +73,7 @@ async function withRenderer<T>(manifestId: string, size: { width: number; height
     const grab = async (fmt: 'png' | 'jpeg') => Buffer.from((await cdp.send('Page.captureScreenshot', { format: fmt, quality: fmt === 'jpeg' ? 95 : undefined, optimizeForSpeed: true, fromSurface: true, captureBeyondViewport: false })).data, 'base64');
     const seek = (t: number) => page.evaluate((t) => (window as any).__render.seek(t), t);
     return fn(seek, grab, errors);
-  });
+  }, { retries: o.retries });
 }
 
 /** composite the whole timeline at project time t → PNG (exactly what the viewer and export show) */
@@ -369,7 +371,7 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
             rendered++; done++;
             if (done % 5 === 0) report();
           }
-        }, (pg) => { page = pg; arm(); (signal.pages ??= new Set()).add(pg); if (signal.aborted) pg.close().catch(() => {}); });
+        }, (pg) => { page = pg; arm(); (signal.pages ??= new Set()).add(pg); if (signal.aborted) pg.close().catch(() => {}); }, { retries: 0 });
         if (watchdog) clearTimeout(watchdog);
         await enc.finish();
         pos = b;
