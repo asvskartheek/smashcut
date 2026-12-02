@@ -433,15 +433,66 @@
     } catch (e) { reportError('render(t) failed: ' + e.message); }
   }
 
-  async function seekVideos(t) {
+  async function seekVideos(t, exact) {
     const vids = [...document.querySelectorAll('video')];
     await Promise.all(vids.map((v) => {
       const start = Number(v.dataset.start || 0), rate = Number(v.dataset.rate || 1);
       const target = Math.max(0, (t - start) * rate);
+      if (exact && v.__studioFrames !== false) return showServerFrame(v, target);
       if (Math.abs(v.currentTime - target) < 0.001) return null;
       return new Promise((r) => { v.addEventListener('seeked', r, { once: true }); v.currentTime = target; setTimeout(r, 2000); });
     }));
   }
+
+  // Export frames: footage inside a clip is decoded by the editor (ffmpeg, streaming sequentially) and shown as the
+  // video's poster, instead of seeking the <video> on every frame. Per-frame seeks of long 1080p footage made the
+  // render browser decode from a keyframe each time, buffer the whole file and eventually crash on long exports.
+  // The element keeps its box, styles and animations; its media is unloaded (no decoder, no buffer).
+  // drawImage / WebGL users read v.__studioFrame (an <img> of the current frame) after the 'seeked' event.
+  function serverSrc(v) {
+    const raw = v.__studioSrc || v.currentSrc || v.getAttribute('src') || (v.querySelector('source') || {}).src || '';
+    try { const u = new URL(raw, location.href); return u.origin === location.origin && u.pathname.startsWith('/p/') ? u.pathname : null; } catch (e) { return null; }
+  }
+  async function showServerFrame(v, target) {
+    const src = serverSrc(v);
+    if (!src) { v.__studioFrames = false; return seekVideos.fallback(v, target); }
+    if (!v.__studioSrc) {
+      v.__studioSrc = src;
+      const meta = { duration: v.duration, videoWidth: v.videoWidth, videoHeight: v.videoHeight };
+      v.pause();
+      v.preload = 'none';
+      v.removeAttribute('src');
+      for (const so of v.querySelectorAll('source')) so.remove();
+      try { v.load(); } catch (e) {}
+      for (const k of Object.keys(meta)) if (meta[k]) { try { Object.defineProperty(v, k, { configurable: true, get: () => meta[k] }); } catch (e) {} }
+    }
+    const dur = v.duration;
+    if (v.loop && dur > 0 && isFinite(dur)) target = target % dur;
+    if (v.__studioT === target && v.__studioFrame) return;
+    const url = '/api/render/vframe?src=' + encodeURIComponent(src) + '&t=' + target.toFixed(4) + '&w=' + studio.width + '&h=' + studio.height + '&r=' + studio.fps;
+    const img = new Image();
+    img.src = url;
+    try { await img.decode(); } catch (e) {
+      // the editor cannot decode this one: fall back to the browser's own seek
+      v.__studioFrames = false;
+      v.__studioSrc = null;
+      v.removeAttribute('poster');
+      v.src = src;
+      return seekVideos.fallback(v, target);
+    }
+    v.__studioFrame = img;
+    v.__studioT = target;
+    v.poster = url;
+    try { v.dispatchEvent(new Event('seeked')); } catch (e) {}
+  }
+  seekVideos.fallback = (v, target) => new Promise((r) => {
+    if (Math.abs(v.currentTime - target) < 0.001 && v.readyState >= 2) return r();
+    const done = () => r();
+    v.addEventListener('seeked', done, { once: true });
+    v.addEventListener('error', done, { once: true });
+    try { v.currentTime = target; } catch (e) { r(); }
+    setTimeout(r, 5000);
+  });
 
   async function seek(t) {
     await ready;
@@ -485,7 +536,7 @@
       lastT = m.t;
       if (isReady) applyTime(m.t);
       // render mode: confirm once this time is fully applied (incl. <video> seeks inside the clip)
-      if (m.ack != null) { if (isReady) await seekVideos(m.t); post({ type: 'seeked', ack: m.ack }); }
+      if (m.ack != null) { if (isReady) await seekVideos(m.t, true); post({ type: 'seeked', ack: m.ack }); }
     }
     if (m.type === 'input') {
       input = { ...input, ...m.input };

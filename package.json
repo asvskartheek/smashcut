@@ -69,6 +69,7 @@
     "test": "tsx test/smoke.ts",
     "bench": "node scripts/bench.mjs",
     "stall-check": "node scripts/stall-check.mjs",
+    "stress:export": "node scripts/export-stress.mjs",
     "typecheck": "tsc --noEmit -p .",
     "prepack": "npm run build",
     "mcp": "node server/mcp/stdio.mjs"

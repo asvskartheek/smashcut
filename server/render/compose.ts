@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import type { ExportJob, Item, Project } from '../../shared/types.ts';
 import { cur, pbase } from '../project.ts';
 import { bus } from '../bus.ts';
-import { nid, slug, sha1, runOk } from '../util.ts';
+import { nid, slug, sha1 } from '../util.ts';
 import { bin, filterComplexFileArgs } from '../bin.ts';
 import { BASE_URL, getSettings } from '../config.ts';
 
@@ -32,29 +32,9 @@ function mediaFile(i: Item) { return i.kind === 'generated' ? i.generated!.outpu
 function isImage(f: string) { return /\.(png|jpe?g|webp|gif|svg)$/i.test(f); }
 
 // ---------------- browser compositor (same Player as the editor) ----------------
-interface Manifest { project: Project; frames: Record<string, { base: string; srcIn: number; fps: number; count: number }>; transparent?: boolean; clips: unknown[]; music: unknown[]; media: unknown[] }
+interface Manifest { project: Project; frames: Record<string, { src: string; fps: number; w: number; h: number }>; transparent?: boolean; clips: unknown[]; music: unknown[]; media: unknown[] }
 const manifests = new Map<string, Manifest>();
 export function getManifest(id: string) { return manifests.get(id); }
-
-/** extract JPEG frames of a video item for the window [srcIn, srcIn+dur] (cached by content) */
-async function videoFrames(it: Item, p: Project, srcIn: number, dur: number) {
-  const store = cur();
-  const f = mediaFile(it);
-  const src = store.p('media', f);
-  const st = fs.statSync(src);
-  const key = sha1(JSON.stringify([f, st.mtimeMs, +srcIn.toFixed(3), +dur.toFixed(3), p.fps, p.width, p.height]));
-  const rel = `.studio/cache/vframes/${key}`;
-  const dir = store.p(rel);
-  const doneFile = path.join(dir, '.done');
-  if (!fs.existsSync(doneFile)) {
-    fs.mkdirSync(dir, { recursive: true });
-    await runOk('ffmpeg', ['-y', '-v', 'error', '-ss', srcIn.toFixed(3), '-t', Math.max(1 / p.fps, dur).toFixed(3), '-i', src,
-      '-vf', `fps=${p.fps},scale=${p.width}:${p.height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos:out_range=full,format=yuvj420p`, '-q:v', '2', '-strict', 'unofficial', '-start_number', '1', path.join(dir, '%06d.jpg')]);
-    fs.writeFileSync(doneFile, '1');
-  }
-  const count = fs.readdirSync(dir).filter((x) => x.endsWith('.jpg')).length;
-  return { base: `${pbase()}/${rel}`, srcIn, fps: p.fps, count };
-}
 
 /** build a render manifest for the time window [from, to] */
 async function makeManifest(from: number, to: number, opts: { transparent?: boolean } = {}): Promise<string> {
@@ -64,14 +44,14 @@ async function makeManifest(from: number, to: number, opts: { transparent?: bool
   // only layers that touch the window are mounted in the renderer (fast single frames)
   const touches = (i: Item) => i.start < to + 0.25 && i.start + i.duration > from - 0.25;
   const project: Project = { ...p0, items: p0.items.filter((i) => touches(i) && (!opts.transparent || i.kind === 'clip')) };
+  // footage on the video track: the renderer shows frames the editor decodes on demand (/api/render/vframe, one
+  // ffmpeg stream per footage file and position) — nothing extracted to disk, no wait before the first frame
   const frames: Manifest['frames'] = {};
   for (const it of visualLayers(project)) {
     if (it.kind !== 'media' && it.kind !== 'generated') continue;
     const f = mediaFile(it);
     if (isImage(f)) continue;
-    const s = Math.max(it.start, from), e = Math.min(it.start + it.duration, to);
-    if (e < s) continue;
-    frames[it.id] = await videoFrames(it, project, it.in + (s - it.start), e - s + 1 / project.fps);
+    frames[it.id] = { src: `${pbase()}/media/${f.split('/').map(encodeURIComponent).join('/')}`, fps: project.fps, w: project.width, h: project.height };
   }
   const id = nid();
   manifests.set(id, { project, frames, transparent: opts.transparent, clips: store.listClips(), music: store.listMusic(), media: store.listMedia() });
@@ -258,6 +238,10 @@ export function resumeExport() {
 const QUALITY = { high: 15, standard: 19, small: 26 } as const;
 /** longest export segment (seconds of output): one renderer page + one encoder each */
 const SEGMENT_S = 8;
+/** a segment is retried this many times in all (renderer crash, killed browser, hung frame) before the export fails */
+const SEGMENT_ATTEMPTS = 5;
+/** longest a single frame may take (seek + capture) before its page is treated as hung */
+const FRAME_TIMEOUT_MS = Number(process.env.STUDIO_FRAME_TIMEOUT_MS) || 180_000;
 /** below this much available memory, extra render pages wait for a running one to finish */
 const MIN_FREE_MB = 1200;
 
@@ -291,7 +275,7 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
   const segs: [number, number][] = [];
   for (let a = 0; a < outFrames; a += segLen) segs.push([a, Math.min(outFrames, a + segLen)]);
   const pngIn = alphaOut || format === 'gif';
-  const workDir = store.p('.studio', 'cache', 'segments', sha1(JSON.stringify({ v: 2, from, to, N, alphaOut, format, q: o.quality, scale, p: JSON.stringify(p), design: fs.existsSync(store.p('design.json')) ? fs.readFileSync(store.p('design.json'), 'utf8') : '' })));
+  const workDir = store.p('.studio', 'cache', 'segments', sha1(JSON.stringify({ v: 3, from, to, N, alphaOut, format, q: o.quality, scale, p: JSON.stringify(p), design: fs.existsSync(store.p('design.json')) ? fs.readFileSync(store.p('design.json'), 'utf8') : '' })));
   fs.mkdirSync(workDir, { recursive: true });
   const timeOf = (j: number) => from + Math.floor(j / N) / fps + (N > 1 ? ((j % N) / N) * (shutter / fps) : 0);
   const segFile = (i: number) => path.join(workDir, `seg-${String(i).padStart(5, '0')}.mkv`);
@@ -343,24 +327,37 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
     const manifestId = await makeManifest(timeOf(a * N), timeOf(b * N - 1) + 1 / fps, { transparent: alphaOut });
     const enc = startEncoder(file);
     let rendered = 0;
+    let page: { close: () => Promise<void> } | null = null;
+    // watchdog: a frame that takes minutes means a hung page (a stuck seek never rejects) — close it and retry
+    let watchdog: NodeJS.Timeout | null = null;
+    const arm = () => { if (watchdog) clearTimeout(watchdog); watchdog = setTimeout(() => { hung = true; page?.close().catch(() => {}); }, FRAME_TIMEOUT_MS); };
+    let hung = false;
     try {
       await withRenderer(manifestId, { width: p.width, height: p.height }, async (seek, grab) => {
         for (let j = a * N; j < b * N; j++) {
           check();
+          arm();
           await seek(timeOf(j));
           await enc.write(await grab(pngIn ? 'png' : 'jpeg'));
           rendered++; done++;
           if (done % 5 === 0) report();
         }
-      }, (pg) => { (signal.pages ??= new Set()).add(pg); if (signal.aborted) pg.close().catch(() => {}); });
+      }, (pg) => { page = pg; arm(); (signal.pages ??= new Set()).add(pg); if (signal.aborted) pg.close().catch(() => {}); });
+      if (watchdog) clearTimeout(watchdog);
       await enc.finish();
     } catch (e) {
+      if (watchdog) clearTimeout(watchdog);
       enc.kill();
       done -= rendered;
+      report();
       if (signal.aborted) throw new Error('cancelled'); // the page was closed by cancel
-      if ((e as Error).message === 'cancelled' || failed || attempt >= 2) throw e;
+      if ((e as Error).message === 'cancelled' || failed || attempt >= SEGMENT_ATTEMPTS - 1) {
+        throw new Error(`segment ${i + 1}/${segs.length} (${(from + a / fps).toFixed(1)}–${(from + b / fps).toFixed(1)} s) failed ${attempt + 1}×: ${hung ? 'a frame hung for ' + FRAME_TIMEOUT_MS / 1000 + ' s' : (e as Error).message}`);
+      }
+      console.warn(`  export: segment ${i + 1}/${segs.length} failed (${hung ? 'hung frame' : String((e as Error).message).split('\n')[0]}), retrying (${attempt + 2}/${SEGMENT_ATTEMPTS})`);
+      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
       return renderSegment(i, attempt + 1);
-    } finally { manifests.delete(manifestId); }
+    } finally { manifests.delete(manifestId); if (page) signal.pages?.delete(page); }
   };
   // a pool of renderWorkers pages takes segments in timeline order; a worker beyond the first waits while the machine
   // is short of memory, so a small laptop renders on fewer pages instead of swapping

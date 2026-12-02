@@ -6,7 +6,8 @@ import { spawn } from 'node:child_process';
 import type { FastifyInstance } from 'fastify';
 import type { Comment, Item, Project, PackageManifest, AgentKind, Reference, Task } from '../shared/types.ts';
 import { ROOT, GALLERY_DIR, LIBRARY_DIR, PROJECTS_DIR, getSettings, saveSettings, getRecents, HOME_DIR, maskSettings, unmaskPatch } from './config.ts';
-import { cur, hasProject, openProject, ProjectStore, MEDIA_EXT, pbase, runIn, openStores, projectId } from './project.ts';
+import { cur, hasProject, openProject, ProjectStore, MEDIA_EXT, pbase, runIn, openStores, projectId, storeById } from './project.ts';
+import { videoFrameAt, isReadableFile } from './render/vframes.ts';
 import { bus } from './bus.ts';
 import { nid, readJson, writeJson, copyDir, slug, safeJoin, run, sha1 } from './util.ts';
 import sharp from 'sharp';
@@ -912,6 +913,19 @@ export async function registerRoutes(app: FastifyInstance) {
   });
 
   // ---------- renderer manifests (headless Player) ----------
+  // export: a frame of footage that a clip plays in a <video>, decoded by ffmpeg (src = the video's URL path, /p/<project>/…)
+  app.get<{ Querystring: { src: string; t: string; w?: string; h?: string; r?: string } }>('/api/render/vframe', async (req, reply) => {
+    const q = req.query;
+    let srcPath = String(q.src || '');
+    try { srcPath = decodeURIComponent(srcPath); } catch {}
+    const m = /^\/p\/([0-9a-f]{10})\/(.+)$/.exec(srcPath);
+    const store = m ? storeById(m[1]) : null;
+    if (!m || !store || m[2].split('/').includes('..')) throw Object.assign(new Error('unsupported video source'), { statusCode: 404 });
+    const file = path.join(store.dir, m[2]);
+    if (!isReadableFile(file)) throw Object.assign(new Error('video not found'), { statusCode: 404 });
+    const jpg = await videoFrameAt(file, Number(q.t) || 0, { w: Number(q.w) || 1920, h: Number(q.h) || 1080, rate: Number(q.r) || 30 });
+    return reply.header('cache-control', 'no-store').type('image/jpeg').send(jpg);
+  });
   app.get<{ Params: { id: string } }>('/api/render/manifest/:id', async (req) => {
     const m = getManifest(req.params.id);
     if (!m) throw Object.assign(new Error('manifest not found'), { statusCode: 404 });

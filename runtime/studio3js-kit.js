@@ -750,7 +750,11 @@ export async function screenTexture(S, src, aspect, o = {}) {
     const tex = new THREE.VideoTexture(v);
     tex.colorSpace = THREE.SRGBColorSpace;
     v.addEventListener('loadedmetadata', () => fit(tex, v.videoWidth, v.videoHeight));
-    v.addEventListener('seeked', () => { tex.needsUpdate = true; S._redraw?.(); });
+    v.addEventListener('seeked', () => {
+      // export: the runtime shows editor-decoded frames (v.__studioFrame, an <img>) instead of seeking the video
+      if (v.__studioFrame && tex.image !== v.__studioFrame) tex.image = v.__studioFrame;
+      tex.needsUpdate = true; S._redraw?.();
+    });
     const update = (t) => {
       // editor preview (no frame-exact seek from the runtime): keep the video in step after the frame is posed
       queueMicrotask(() => {
