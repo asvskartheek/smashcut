@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentEvent, PermissionRequest, Task } from '../../../shared/types';
 import { useStore, setState, actions, api, pfile } from '../store';
-import { sceneChip } from './Storyboard';
+import { sceneChip, SceneActions } from './Storyboard';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
 import { ChatRefs, addRefFiles } from './ChatRefs';
@@ -503,6 +503,7 @@ function Composer({ task }: { task: Task | null }) {
       onDrop={(e) => { if (!e.dataTransfer.files.length) return; e.preventDefault(); setDropping(false); addRefFiles(Array.from(e.dataTransfer.files)); }}>
       {dropping && <div className="composer-drop">{t('Drop — it becomes a reference and goes with this message')}</div>}
       <ChatRefs />
+      <SceneActions />
       {missing && <div className="composer-warn">{t('CLI “{agent}” not found in PATH', { agent })}</div>}
       {ctx.length > 0 && (
         <div className="ctx-chips">

@@ -12,7 +12,7 @@ import { VersionDialog } from './components/VersionDialog';
 import { GeneratorSettings } from './components/GeneratorSettings';
 import { Home } from './components/Home';
 import { uniqueProjectName } from './components/HeroComposer';
-import { Storyboard, SelectionBar } from './components/Storyboard';
+import { Storyboard } from './components/Storyboard';
 import { SceneStrip, useTimelineHotkey } from './components/SceneStrip';
 import { useTransportKeys } from './transportKeys';
 import { Teleprompter } from './components/Teleprompter';
@@ -72,7 +72,6 @@ export function App() {
           <div className={'swap-layer' + (view === 'story' ? '' : ' off')}>{view === 'story' && <Storyboard project={project} />}</div>
           <div className={'swap-layer' + (view === 'edit' ? '' : ' off')}><Viewer project={project} /></div>
           <div className={'swap-layer' + (view === 'board' ? '' : ' off')}>{view === 'board' && <Board project={project} />}</div>
-          {view !== 'board' && <SelectionBar />}
         </div>
         <Side project={project} />
         <Library />

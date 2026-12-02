@@ -16,6 +16,7 @@ export function SceneStrip({ project }: { project: Project }) {
   const scenes = useStore((s) => s.script.scenes);
   const sel = useStore((s) => s.sceneSelection);
   const playing = useStore((s) => s.playing);
+  const editView = useStore((s) => s.view === 'edit');
   const agents = useSceneAgents();
   const end = Math.max(projectEnd(project), ...scenes.map((s) => s.start + s.duration), 1);
   const head = useRef<HTMLDivElement>(null);
@@ -50,10 +51,11 @@ export function SceneStrip({ project }: { project: Project }) {
   };
   return (
     <div className="strip">
-      <button className="icon-btn skip-btn" title={t('Back 10 s (←) · 20 s (⇧←)')} onClick={(e) => skip(e.shiftKey ? -20 : -10)}><Icon name="skipBack" size={12} /><span>10</span></button>
+      {!editView && <button className="icon-btn skip-btn" title={t('Back 10 s (←) · 20 s (⇧←)')} onClick={(e) => skip(e.shiftKey ? -20 : -10)}><Icon name="skipBack" size={12} /><span>10</span></button>}
       <button className="strip-play" onClick={togglePlay} aria-label={playing ? t('Pause') : t('Play')}><Icon name={playing ? 'pause' : 'play'} size={13} /></button>
-      <button className="icon-btn skip-btn" title={t('Forward 10 s (→) · 20 s (⇧→)')} onClick={(e) => skip(e.shiftKey ? 20 : 10)}><span>10</span><Icon name="stepFwd" size={12} /></button>
-      <SpeedButton />
+      {/* the edit view has these under the preview */}
+      {!editView && <><button className="icon-btn skip-btn" title={t('Forward 10 s (→) · 20 s (⇧→)')} onClick={(e) => skip(e.shiftKey ? 20 : 10)}><span>10</span><Icon name="stepFwd" size={12} /></button>
+      <SpeedButton /></>}
       <span ref={clock} className="mono strip-clock" />
       <div className="strip-lane" ref={lane} onPointerDown={scrub}>
         {scenes.length ? scenes.map((sc, i) => (
