@@ -29,8 +29,9 @@ interface Session extends Key {
   chain: Promise<unknown>;
 }
 
-const MAX_SESSIONS = Number(process.env.STUDIO_VFRAME_SESSIONS) || 8;
-const IDLE_MS = 30_000;
+const MAX_SESSIONS = Number(process.env.STUDIO_VFRAME_SESSIONS) || 6;
+/** a session nobody read from for this long is closed (a page that moved on, a finished segment) */
+const IDLE_MS = 8_000;
 /** how far ahead (seconds) reading on through the pipe still beats starting a new decoder at the target */
 const SKIP_AHEAD_S = 4;
 const sessions = new Set<Session>();
@@ -39,8 +40,8 @@ const SOI = Buffer.from([0xff, 0xd8]), EOI = Buffer.from([0xff, 0xd9]);
 
 function spawnSession(k: Key, t0: number): Session {
   const vf = `fps=${k.rate},scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic:out_range=full,format=yuvj420p`;
-  const proc = spawn(bin('ffmpeg'), ['-v', 'error', '-nostdin', '-threads', '2', '-ss', t0.toFixed(4), '-i', k.file, '-an', '-sn', '-dn', '-vf', vf,
-    '-f', 'image2pipe', '-c:v', 'mjpeg', '-q:v', '2', '-strict', 'unofficial', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const proc = spawn(bin('ffmpeg'), ['-v', 'error', '-nostdin', '-threads', '2', '-ss', t0.toFixed(4), '-i', k.file, '-an', '-sn', '-dn', '-filter_threads', '1', '-vf', vf,
+    '-f', 'image2pipe', '-c:v', 'mjpeg', '-threads', '1', '-q:v', '2', '-strict', 'unofficial', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
   const s: Session = { ...k, key: keyOf(k), t0, next: 0, last: null, proc, buf: Buffer.alloc(0), frames: [], ended: false, waiter: null, lastUsed: Date.now(), chain: Promise.resolve() };
   const wake = () => { const w = s.waiter; s.waiter = null; w?.(); };
   proc.stdout!.on('data', (d: Buffer) => {
@@ -160,6 +161,6 @@ export function closeVideoFrameSessions() { for (const s of [...sessions]) close
 setInterval(() => {
   const now = Date.now();
   for (const s of [...sessions]) if (now - s.lastUsed > IDLE_MS) close(s);
-}, 5000).unref();
+}, 2000).unref();
 
 export const isReadableFile = (f: string) => { try { return fs.statSync(f).isFile(); } catch { return false; } };
