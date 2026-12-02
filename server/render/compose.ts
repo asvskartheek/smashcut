@@ -230,6 +230,9 @@ function etaTracker() {
 export function resumeExport() {
   const f = cur().p('.studio', 'exports', 'active.json');
   if (!fs.existsSync(f)) return null;
+  // an export started (e.g. over the API) before the project finished opening is the one to keep: a second run of the
+  // same range would race it on the same segment files
+  if (getJobs().some((j) => j.status === 'running')) return null;
   try {
     const opts = JSON.parse(fs.readFileSync(f, 'utf8'));
     bus.send({ type: 'notice', level: 'info', ...msg('Resuming the export interrupted by a restart (finished frames come from the cache)') });

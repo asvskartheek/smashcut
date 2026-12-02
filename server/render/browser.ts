@@ -191,24 +191,31 @@ export async function withPage<T>(viewport: { width: number; height: number }, f
   }
 }
 
+/** a browser call that must settle: a SIGKILLed browser has left launch / newContext / close pending forever */
+function bounded<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let t: NodeJS.Timeout;
+  return Promise.race([p, new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error(`${what} timed out — Target page, context or browser has been closed`)), ms); })]).finally(() => clearTimeout(t));
+}
+
 async function withPageOnce<T>(viewport: { width: number; height: number }, fn: (page: Page, errors: string[]) => Promise<T>): Promise<T> {
   await sem.acquire();
   let ctx: Awaited<ReturnType<Browser['newContext']>> | undefined;
   let used: Browser | undefined;
   try {
-    let b = await getBrowser();
-    if (useOf(b).retired || !b.isConnected()) { if (liveBrowser === b) { browserP = null; liveBrowser = null; } b = await getBrowser(); }
+    let b = await bounded(getBrowser(), 200_000, 'browser launch');
+    if (useOf(b).retired || !b.isConnected()) { if (liveBrowser === b) { browserP = null; liveBrowser = null; } b = await bounded(getBrowser(), 200_000, 'browser launch'); }
     const u = useOf(b);
     u.pages++; u.active++;
     used = b;
-    ctx = await b.newContext({ viewport, deviceScaleFactor: 1 });
-    const page = await ctx.newPage();
+    const ctxP = b.newContext({ viewport, deviceScaleFactor: 1 });
+    ctx = await bounded(ctxP, 30_000, 'newContext').catch((e) => { ctxP.then((c) => c.close().catch(() => {}), () => {}); throw e; });
+    const page = await bounded(ctx.newPage(), 30_000, 'newPage');
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(e.message));
     page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
     return await fn(page, errors);
   } finally {
-    await ctx?.close().catch(() => {});
+    if (ctx) await bounded(ctx.close(), 15_000, 'context close').catch(() => {});
     if (used) {
       const u = useOf(used);
       u.active--;
