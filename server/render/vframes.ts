@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { bin } from '../bin.ts';
+import { probeFootage } from './fastpath.ts';
 
 /**
  * Footage frames for export, decoded by ffmpeg instead of the render browser.
@@ -47,7 +48,9 @@ function spawnSession(k: Key, t: number, owner: string): Session {
   // into slot 0 — the export showed frame k+1 at time k. From a quarter frame early, frame 0 is the frame at t0.
   const t0 = Math.round(t * k.rate) / k.rate;
   const ss = Math.max(0, t0 - 0.25 / k.rate);
-  const vf = `fps=${k.rate},scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic:out_range=full,format=yuvj420p`;
+  // JPEG is BT.601 full range to the browser: convert from the source's own matrix (a plain range change showed HD
+  // footage with BT.709 colours read as BT.601 — reds and greens shifted against the editor's preview)
+  const vf = `fps=${k.rate},scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic:${jpegMatrix(k.file)},format=yuvj420p`;
   const proc = spawn(bin('ffmpeg'), ['-v', 'error', '-nostdin', '-threads', '2', '-ss', ss.toFixed(6), '-i', k.file, '-an', '-sn', '-dn', '-filter_threads', '1', '-vf', vf,
     '-f', 'image2pipe', '-c:v', 'mjpeg', '-threads', '1', '-q:v', '2', '-strict', 'unofficial', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
   const s: Session = { ...k, key: keyOf(k), t0, owner, next: 0, last: null, proc, buf: Buffer.alloc(0), frames: [], ended: false, waiter: null, lastUsed: Date.now(), chain: Promise.resolve() };
@@ -75,6 +78,7 @@ function spawnSession(k: Key, t: number, owner: string): Session {
   return s;
 }
 
+const jpegMatrix = (file: string) => `in_color_matrix=${probeFootage(file)?.matrix || 'auto'}:out_color_matrix=bt601:out_range=full`;
 const keyOf = (k: Key) => `${k.file}|${k.w}x${k.h}@${k.rate}`;
 
 async function nextFrame(s: Session): Promise<Buffer | null> {
@@ -152,7 +156,7 @@ async function lastFrameOf(k: Key): Promise<Buffer | null> {
   const key = keyOf(k);
   if (tails.has(key)) return tails.get(key)!;
   const out = await new Promise<Buffer | null>((resolve) => {
-    const p = spawn(bin('ffmpeg'), ['-v', 'error', '-nostdin', '-sseof', '-1', '-i', k.file, '-an', '-vf', `scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range=full,format=yuvj420p`,
+    const p = spawn(bin('ffmpeg'), ['-v', 'error', '-nostdin', '-sseof', '-1', '-i', k.file, '-an', '-vf', `scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:${jpegMatrix(k.file)},format=yuvj420p`,
       '-q:v', '2', '-strict', 'unofficial', '-f', 'image2pipe', '-c:v', 'mjpeg', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] });
     const chunks: Buffer[] = [];
     p.stdout.on('data', (d) => chunks.push(d));

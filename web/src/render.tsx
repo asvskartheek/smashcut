@@ -38,7 +38,9 @@ window.__render = {
     renderSync.waits = [];
     time.set(t);
     await Promise.all(renderSync.waits);
-    // two frames so the compositor has painted every layer (iframes included)
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    // one animation frame so style, layout and every layer (iframes included) are committed; the capture itself then
+    // forces a fresh compositor frame (two frames here cost ~10 ms per frame and changed nothing in the stress test)
+    const rafs = Number(new URLSearchParams(location.search).get('raf') ?? 1);
+    for (let i = 0; i < rafs; i++) await new Promise((r) => requestAnimationFrame(r));
   },
 };

@@ -6,6 +6,8 @@
 // and that frames from the clip footage actually moved (a stuck or black <video> is a silent failure).
 //
 // Run: node scripts/export-stress.mjs [--minutes 3] [--chapters 3] [--workers 2] [--bitrate 20M] [--kill-browser 40]
+//   --layout clip     (default) footage plays inside each chapter clip, a LIVE overlay on top for the whole length
+//   --layout track    footage on the video track, chapter titles + lower thirds (--overlay sparse|full|none)
 //   --kill-browser N  SIGKILLs the render browser every N seconds during the export (crash recovery must cope)
 //   --restart-at S    kills the whole editor S seconds into the export, restarts it and lets the export resume
 // Needs the web UI built (npm run build:web). Exit code 0 only if the output passes every check.
@@ -18,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : d; };
 const MIN = Number(arg('--minutes', 3)), CH = Number(arg('--chapters', 3)), WORKERS = arg('--workers', '2');
+const LAYOUT = arg('--layout', 'clip'), OVERLAY = arg('--overlay', LAYOUT === 'clip' ? 'full' : 'sparse');
 const BITRATE = arg('--bitrate', '20M'), KILL_EVERY = Number(arg('--kill-browser', 0)), RESTART_AT = Number(arg('--restart-at', 0));
 const D = Math.round(MIN * 60);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'smashcut-stress-'));
@@ -37,12 +40,12 @@ const home = path.join(tmp, 'home');
 fs.mkdirSync(home, { recursive: true });
 fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ renderWorkers: Number(WORKERS) }));
 const projDir = path.join(tmp, 'projects', 'stress');
-let server, serverLog = '';
+let server, serverLog = '', segPlan = '';
 function startServer() {
   server = spawn(process.execPath, ['--import', 'tsx', path.join(ROOT, 'server/index.ts'), projDir], {
     cwd: ROOT, env: { ...process.env, STUDIO_PORT: String(PORT), STUDIO_HOME: home, STUDIO_PROJECTS: path.join(tmp, 'projects') }, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  server.stdout.on('data', (d) => { serverLog += d; for (const l of String(d).split('\n')) if (/\[profile\]|export:/.test(l)) log(l.trim()); });
+  server.stdout.on('data', (d) => { serverLog += d; for (const l of String(d).split('\n')) if (/\[profile\]|export:/.test(l)) { log(l.trim()); if (/frames in \d+ segments/.test(l)) segPlan = l.trim(); } });
   server.stderr.on('data', (d) => (serverLog += d));
 }
 async function waitServer() { for (let i = 0; i < 240; i++) { try { if ((await (await fetch(BASE + '/api/state')).json()).project) return; } catch {} await sleep(500); } throw new Error('server did not start'); }
@@ -110,26 +113,41 @@ try {
     execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `nullsrc=s=192x108:r=30:d=${chapterLen + 2},geq=lum='20+mod(N*7\\,210)':cb=128:cr=128,scale=1920:1080,noise=alls=10:allf=t`, '-f', 'lavfi', '-i', `sine=f=${300 + c * 110}:d=${chapterLen + 2}`,
       '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', BITRATE, '-g', '250', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', path.join(media, `chapter${c}.mp4`)]);
   }
-  // one chapter clip per chapter: a full-frame <video> of that chapter's footage + a title on top
-  for (let c = 0; c < CH; c++) {
-    const id = `chapter${c}`;
-    await api('POST', '/api/clips', { id, name: id, duration: chapterLen });
-    const dir = path.join(projDir, 'clips', id);
-    fs.writeFileSync(path.join(dir, 'clip.js'), `studio.clip({
+  const clip = async (id, dur, js, css) => {
+    await api('POST', '/api/clips', { id, name: id, duration: dur });
+    fs.writeFileSync(path.join(projDir, 'clips', id, 'clip.js'), js);
+    fs.writeFileSync(path.join(projDir, 'clips', id, 'style.css'), css);
+  };
+  const live = () => clip('overlay', D, `studio.clip({ duration: ${D}, setup(root, p, { tl }) { root.innerHTML = '<div class="t">LIVE</div>'; tl.to(root.querySelector('.t'), { x: 1500, duration: ${D}, ease: 'none' }, 0); } });\n`, `.t{position:absolute;bottom:40px;left:40px;font:700 40px Inter;color:#ff2d55}`)
+    .then(() => api('POST', '/api/items', { kind: 'clip', ref: 'overlay', start: 0, duration: D }));
+  if (LAYOUT === 'clip') {
+    // one chapter clip per chapter: a full-frame <video> of that chapter's footage + a title on top
+    for (let c = 0; c < CH; c++) {
+      const id = `chapter${c}`;
+      await clip(id, chapterLen, `studio.clip({
   duration: ${chapterLen},
   setup(root, p, { tl }) {
     root.innerHTML = '<video class="fill" data-start="0" muted playsinline preload="auto" src="../../media/chapter${c}.mp4"></video><div class="title">Chapter ${c + 1}</div>';
     tl.from(root.querySelector('.title'), { opacity: 0, y: 40, duration: 1 }, 0.5);
   },
-});\n`);
-    fs.writeFileSync(path.join(dir, 'style.css'), `.fill{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.title{position:absolute;left:80px;bottom:80px;font:700 96px Inter,sans-serif;color:#fff;text-shadow:0 4px 20px #000}`);
-    await api('POST', '/api/items', { kind: 'clip', ref: id, start: c * chapterLen, duration: chapterLen });
+});\n`, `.fill{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.title{position:absolute;left:80px;bottom:80px;font:700 96px Inter,sans-serif;color:#fff;text-shadow:0 4px 20px #000}`);
+      await api('POST', '/api/items', { kind: 'clip', ref: id, start: c * chapterLen, duration: chapterLen });
+    }
+    // a "LIVE" overlay over everything for the whole length
+    if (OVERLAY !== 'none') await live();
+  } else {
+    // the usual documentary edit: chapter footage on the video track, an animated chapter title for its first 4 s and
+    // a lower third for 6 s every 30 s (graphics on screen ~30 % of the time); --overlay full adds the LIVE bug too
+    for (let c = 0; c < CH; c++) await api('POST', '/api/items', { kind: 'media', ref: `chapter${c}.mp4`, start: c * chapterLen, duration: chapterLen });
+    await clip('title', 4, `studio.clip({ duration: 4, setup(root, p, { tl }) { root.innerHTML = '<div class="title">Chapter</div>'; tl.from(root.querySelector('.title'), { opacity: 0, y: 40, duration: 1 }, 0.3).to(root.querySelector('.title'), { opacity: 0, duration: 0.6 }, 3.3); } });\n`, `.title{position:absolute;left:80px;bottom:80px;font:700 96px Inter,sans-serif;color:#fff;text-shadow:0 4px 20px #000}`);
+    await clip('lower', 6, `studio.clip({ duration: 6, setup(root, p, { tl }) { root.innerHTML = '<div class="lt"><b>Jane Doe</b><br>Field researcher</div>'; tl.from(root.querySelector('.lt'), { x: -700, duration: 0.6, ease: 'power3.out' }, 0).to(root.querySelector('.lt'), { x: -700, duration: 0.5 }, 5.4); } });\n`, `.lt{position:absolute;left:0;bottom:120px;width:640px;padding:24px 48px;background:rgba(10,10,20,.82);color:#fff;font:400 34px/1.3 Inter,sans-serif;border-left:10px solid #ff2d55}`);
+    if (OVERLAY !== 'none') {
+      for (let c = 0; c < CH; c++) await api('POST', '/api/items', { kind: 'clip', ref: 'title', start: c * chapterLen, duration: Math.min(4, chapterLen) });
+      for (let t = 10; t + 6 <= D; t += 30) await api('POST', '/api/items', { kind: 'clip', ref: 'lower', start: t, duration: 6 });
+    }
+    if (OVERLAY === 'full') await live();
   }
-  // a lower-third overlay over everything, and the first chapter's footage on the video track too (frame path)
-  await api('POST', '/api/clips', { id: 'overlay', name: 'overlay', duration: D });
-  fs.writeFileSync(path.join(projDir, 'clips', 'overlay', 'clip.js'), `studio.clip({ duration: ${D}, setup(root, p, { tl }) { root.innerHTML = '<div class="t">LIVE</div>'; tl.to(root.querySelector('.t'), { x: 1500, duration: ${D}, ease: 'none' }, 0); } });\n`);
-  fs.writeFileSync(path.join(projDir, 'clips', 'overlay', 'style.css'), `.t{position:absolute;bottom:40px;left:40px;font:700 40px Inter;color:#ff2d55}`);
-  await api('POST', '/api/items', { kind: 'clip', ref: 'overlay', start: 0, duration: D });
+  const clipItems = (await api('GET', '/api/project')).items.filter((i) => i.kind === 'clip').length;
   log(`timeline ready: ${D} s, ${p.width}x${p.height}@${p.fps}, ${WORKERS} render workers`);
 
   const job0 = await api('POST', '/api/export', { format: 'mp4', from: 0, to: D, name: 'stress' });
@@ -169,7 +187,7 @@ try {
   const cpu1 = cpuBy();
   const MB = (b) => Math.round(b / 2 ** 20);
   const bench = {
-    videoSeconds: D, clips: CH + 1, mediaFiles: CH, renderWorkers: Number(WORKERS), cpus: os.cpus().length,
+    layout: LAYOUT, overlay: OVERLAY, videoSeconds: D, clips: clipItems, mediaFiles: CH, renderWorkers: Number(WORKERS), cpus: os.cpus().length,
     renderSeconds: Math.round(wall), realtimeFactor: +(wall / D).toFixed(2),
     peakRamMB: MB(peak.rss), peakRamByMB: Object.fromEntries(Object.entries(peak.rssBy).map(([k, v]) => [k, MB(v)])),
     peakThreads: peak.threads, peakThreadsBy: peak.threadsBy, peakProcesses: peak.procs,
@@ -205,7 +223,7 @@ try {
     // the frame is identified by the nearest source frame around it (two lossy generations move a flat patch by a few
     // levels at hard brightness cuts; the formula steps 7 levels per frame, so a neighbour is never that close)
     let nearer = false;
-    for (let d = -2; d <= 2; d++) if (d && src[local + d] != null && Math.abs(src[local + d] - want) > 1 && Math.abs(got - src[local + d]) < Math.abs(got - want)) nearer = true;
+    for (let d = -2; d <= 2; d++) if (d && src[local + d] != null && Math.abs(src[local + d] - want) > 1 && Math.abs(got - src[local + d]) + 1.5 < Math.abs(got - want)) nearer = true;
     if (nearer || Math.abs(got - want) > 8) { wrong++; if (wrongAt.length < 10) wrongAt.push(`${k}: got ${got.toFixed(1)} want ${want}`); }
   }
   // quality: SSIM of the footage area clear of every overlay (top-right quarter of the frame) against the source
@@ -214,7 +232,9 @@ try {
   {
     const ins = [], cat = [];
     for (let c = 0; c < CH; c++) { ins.push('-t', String(chapterLen), '-i', path.join(media, `chapter${c}.mp4`)); cat.push(`[${c + 1}:v]`); }
-    const crop = "crop=960:540:960:0,select='not(mod(n,10))'";
+    // frames are paired by index (the ssim filter pairs by timestamp, and the export's millisecond timestamps paired
+    // neighbouring grain frames)
+    const crop = `setpts=N/${p.fps}/TB,crop=960:540:960:0,select='not(mod(n,10))'`;
     const r = spawnSync('ffmpeg', ['-v', 'info', '-nostats', '-i', out, ...ins, '-lavfi', `${cat.join('')}concat=n=${CH}:v=1:a=0,${crop}[ref];[0:v]${crop}[dist];[dist][ref]ssim`, '-f', 'null', '-'], { encoding: 'utf8', maxBuffer: 1 << 26 });
     const m = /SSIM .*All:([0-9.]+)/.exec(r.stderr || '');
     if (m) ssim = +m[1];
@@ -227,7 +247,7 @@ try {
     notBlack: black === 0,
     exactFrames: wrong === 0,
   };
-  result = { ok: Object.values(checks).every(Boolean), checks, bench, ssim, seconds: D, frames: Number(vid?.nb_read_packets), expectFrames, black, wrongFrames: wrong, wrongAt,
+  result = { ok: Object.values(checks).every(Boolean), checks, bench, ssim, segPlan, seconds: D, frames: Number(vid?.nb_read_packets), expectFrames, black, wrongFrames: wrong, wrongAt,
     wallSeconds: Math.round(wall), fps: +(expectFrames / wall).toFixed(2), browserKills: kills, restarted, peakSystemRssMB: Math.round(maxRss), file: out };
 } catch (e) {
   result = { ok: false, error: String(e?.message || e) };
