@@ -556,10 +556,13 @@
     // everything else: above the video (stays, captured with alpha) or below it (invisible anyway → hidden)
     if (!holeStyle) { holeStyle = document.createElement('style'); document.head.appendChild(holeStyle); }
     holeStyle.textContent = HOLE_CSS + '*{pointer-events:auto!important}';
+    // the classification costs one hit test per element: a clip with hundreds of elements is cheaper drawn normally
+    const all = document.body.getElementsByTagName('*');
+    if (all.length > 400) return no(15);
     const anc = new Set(chain), below = new Set();
     let ok = true;
     try {
-      for (const el of document.body.querySelectorAll('*')) {
+      for (const el of all) {
         if (el === v || anc.has(el) || el.closest('svg defs, template, script, style')) continue;
         const rects = [...el.getClientRects()].filter((q) => q.width > 0 && q.height > 0 && q.right > 0 && q.bottom > 0 && q.left < W && q.top < H);
         if (!rects.length) continue;
