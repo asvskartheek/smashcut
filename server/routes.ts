@@ -17,7 +17,7 @@ import { listSkills, syncSkills } from './skills.ts';
 import { probeMedia, analyzeMedia, transcribeMedia } from './media.ts';
 import { renderMusic, musicPeaks } from './render/music.ts';
 import { clipUrl, itemInput, renderClipFrames } from './render/clips.ts';
-import { compositeFrame, compositeFrames, sheet, annotate, startExport, getJobs, cancelExport, getManifest } from './render/compose.ts';
+import { compositeFrames, sheet, annotate, startExport, getJobs, cancelExport, getManifest } from './render/compose.ts';
 import { getTiming, recomputeTiming } from './timing.ts';
 import { spectrogram, loudnessSparkline, type AudioAnalysis } from './audio/analyze.ts';
 import { startReview, reviewStatus, doneGate } from './taste/critic.ts';
@@ -234,6 +234,26 @@ function overview() {
   };
 }
 
+/**
+ * Composite PNGs for a set of project times. Times within SNAPSHOT_RUN_S of each other share one renderer page
+ * (the page boots once, then just seeks); runs further apart render in parallel, each with a short window so
+ * no long stretch of video gets extracted. Was one fresh page per time, one after another.
+ */
+const SNAPSHOT_RUN_S = 2;
+async function snapshotFrames(times: number[]): Promise<Map<number, Buffer>> {
+  const runs: number[][] = [];
+  for (const t of [...new Set(times)].sort((a, b) => a - b)) {
+    const run = runs[runs.length - 1];
+    if (run && t - run[0] <= SNAPSHOT_RUN_S) run.push(t); else runs.push([t]);
+  }
+  const out = new Map<number, Buffer>();
+  await Promise.all(runs.map(async (run) => {
+    const { frames } = await compositeFrames(run, { fmt: 'png', workers: 1 });
+    run.forEach((t, i) => out.set(t, frames[i]));
+  }));
+  return out;
+}
+
 async function sendComments(ids: string[] | undefined, agent?: 'claude' | 'codex', lang = '') {
   const store = cur();
   const p = store.project;
@@ -241,25 +261,26 @@ async function sendComments(ids: string[] | undefined, agent?: 'claude' | 'codex
   if (!drafts.length) throw new Error('no draft comments to send');
   const groups = new Map<string, Comment[]>();
   for (const c of drafts) { const k = c.itemId || c.clipId || '__timeline'; groups.set(k, [...(groups.get(k) || []), c]); }
-  const created = [];
-  for (const [key, list] of groups) {
-    const item = p.items.find((i) => i.id === key) || (list[0].itemId ? p.items.find((i) => i.id === list[0].itemId) : undefined);
-    const clipId = list[0].clipId || (item?.kind === 'clip' ? item.ref : undefined);
-    // annotated snapshots per distinct time
+  // one annotated snapshot per (group, distinct time)
+  const plan = [...groups].map(([key, list]) => {
     const byTime = new Map<string, Comment[]>();
     list.forEach((c) => { const k = c.time.toFixed(2); byTime.set(k, [...(byTime.get(k) || []), c]); });
-    const snapshots: string[] = [];
-    let n = 1;
-    const numbering = new Map(list.map((c, i) => [c.id, i + 1]));
-    for (const [tk, cs] of byTime) {
-      const { png } = await compositeFrame(Number(tk));
-      const ann = await annotate(png, { width: p.width, height: p.height }, cs.map((c) => ({ x: c.x, y: c.y, w: c.w, h: c.h, n: numbering.get(c.id)!, text: c.text })));
-      const rel = `.studio/comments/${slug(key)}-${tk.replace('.', '_')}-${nid()}.png`;
-      fs.writeFileSync(store.p(rel), ann);
-      snapshots.push(rel);
-      for (const c of cs) c.snapshot = rel;
-      n++;
-    }
+    return { key, list, byTime, numbering: new Map(list.map((c, i) => [c.id, i + 1])) };
+  });
+  // every frame is rendered once (groups at the same time share it), then all annotations are drawn in parallel
+  const frames = await snapshotFrames(plan.flatMap((g) => [...g.byTime.keys()].map(Number)));
+  const snaps = await Promise.all(plan.map((g) => Promise.all([...g.byTime].map(async ([tk, cs]) => {
+    const ann = await annotate(frames.get(Number(tk))!, { width: p.width, height: p.height }, cs.map((c) => ({ x: c.x, y: c.y, w: c.w, h: c.h, n: g.numbering.get(c.id)!, text: c.text })));
+    const rel = `.studio/comments/${slug(g.key)}-${tk.replace('.', '_')}-${nid()}.png`;
+    fs.writeFileSync(store.p(rel), ann);
+    for (const c of cs) c.snapshot = rel;
+    return rel;
+  }))));
+  const created = [];
+  for (const [gi, { key, list }] of plan.entries()) {
+    const item = p.items.find((i) => i.id === key) || (list[0].itemId ? p.items.find((i) => i.id === list[0].itemId) : undefined);
+    const clipId = list[0].clipId || (item?.kind === 'clip' ? item.ref : undefined);
+    const snapshots = snaps[gi];
     const prompt = commentTaskPrompt({ clipId, item, project: p, comments: list, snapshots }) + lang;
     const task = startTask({ agent, title: `${list.length} comment${list.length > 1 ? 's' : ''} on ${clipId || 'timeline'}`, prompt, clipId, commentIds: list.map((c) => c.id), images: snapshots.map((s) => store.p(s)) });
     await store.updateComments((all) => { for (const c of all) { const m = list.find((x) => x.id === c.id); if (m) { c.status = 'sent'; c.taskId = task.id; c.snapshot = m.snapshot; c.updatedAt = new Date().toISOString(); } } });
