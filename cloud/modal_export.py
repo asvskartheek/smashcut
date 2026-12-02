@@ -184,7 +184,7 @@ def _exists(path: str) -> bool:
 
 
 @app.local_entrypoint()
-def main(project: str, shard_seconds: float = 60.0, quality: str = "standard", cpu_workers: int = 3,
+def main(project: str, shard_seconds: float = 60.0, quality: str = "standard", cpu_workers: int = 6,
          editor: str = "http://127.0.0.1:4317", from_s: float = 0.0, to_s: float = 0.0):
     project_dir = pathlib.Path(project).expanduser().resolve()
     p = json.loads((project_dir / "project.json").read_text())
