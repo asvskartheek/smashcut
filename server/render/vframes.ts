@@ -13,16 +13,22 @@ import { bin } from '../bin.ts';
  * constant memory). A jump backwards or far ahead starts a new session at that time.
  */
 
-interface Key { file: string; w: number; h: number; rate: number }
+interface Key { file: string; w: number; h: number }
+interface Frame { t: number; jpg: Buffer }
 interface Session extends Key {
   key: string;
+  /** where ffmpeg was started (-ss); decoded frames carry their own times */
   t0: number;
-  /** index of the next frame the pipe will give (frame k shows source time t0 + k / rate) */
-  next: number;
-  last: Buffer | null;
+  /** frame on screen for the last request (the newest frame with time <= that request) */
+  cur: Frame | null;
+  /** decoded frames not consumed yet, in order */
+  frames: Frame[];
+  /** frame times reported by showinfo (stderr) not yet matched to a JPEG (stdout) */
+  times: number[];
+  jpgs: Buffer[];
   proc: ChildProcess;
   buf: Buffer;
-  frames: Buffer[];
+  errBuf: string;
   ended: boolean;
   waiter: (() => void) | null;
   lastUsed: number;
@@ -34,16 +40,31 @@ const MAX_SESSIONS = Number(process.env.STUDIO_VFRAME_SESSIONS) || 6;
 const IDLE_MS = 8_000;
 /** how far ahead (seconds) reading on through the pipe still beats starting a new decoder at the target */
 const SKIP_AHEAD_S = 4;
+/** a session starts this much before the requested time, so the frame on screen at that time is surely decoded */
+const PRE_ROLL_S = 0.5;
+/** float slack when comparing a request time with a frame time */
+const EPS = 1e-4;
 const sessions = new Set<Session>();
 
 const SOI = Buffer.from([0xff, 0xd8]), EOI = Buffer.from([0xff, 0xd9]);
+const keyOf = (k: Key) => `${k.file}|${k.w}x${k.h}`;
 
-function spawnSession(k: Key, t0: number): Session {
-  const vf = `fps=${k.rate},scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic:out_range=full,format=yuvj420p`;
-  const proc = spawn(bin('ffmpeg'), ['-v', 'error', '-nostdin', '-threads', '2', '-ss', t0.toFixed(4), '-i', k.file, '-an', '-sn', '-dn', '-filter_threads', '1', '-vf', vf,
-    '-f', 'image2pipe', '-c:v', 'mjpeg', '-threads', '1', '-q:v', '2', '-strict', 'unofficial', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  const s: Session = { ...k, key: keyOf(k), t0, next: 0, last: null, proc, buf: Buffer.alloc(0), frames: [], ended: false, waiter: null, lastUsed: Date.now(), chain: Promise.resolve() };
+function spawnSession(k: Key, t: number): Session {
+  const t0 = Math.max(0, t - PRE_ROLL_S);
+  // no fps filter: frames come at the file's own times (showinfo reports each one), and a request picks the frame a
+  // <video> would show — the newest one at or before t. (An fps= grid anchored at an arbitrary start rounded near
+  // ties and now and then gave the neighbouring frame.)
+  const vf = `scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic:out_range=full,format=yuvj420p,showinfo`;
+  const proc = spawn(bin('ffmpeg'), ['-hide_banner', '-nostats', '-loglevel', 'info', '-nostdin', '-threads', '2', '-ss', t0.toFixed(6), '-i', k.file, '-an', '-sn', '-dn',
+    '-filter_threads', '1', '-vf', vf, '-fps_mode', 'passthrough', '-f', 'image2pipe', '-c:v', 'mjpeg', '-threads', '1', '-q:v', '2', '-strict', 'unofficial', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const s: Session = { ...k, key: keyOf(k), t0, cur: null, frames: [], times: [], jpgs: [], proc, buf: Buffer.alloc(0), errBuf: '', ended: false, waiter: null, lastUsed: Date.now(), chain: Promise.resolve() };
   const wake = () => { const w = s.waiter; s.waiter = null; w?.(); };
+  const pair = () => {
+    while (s.times.length && s.jpgs.length) s.frames.push({ t: s.t0 + s.times.shift()!, jpg: s.jpgs.shift()! });
+    // backpressure: a session runs at most a few frames ahead of the export
+    if (s.frames.length >= 8) proc.stdout!.pause();
+    wake();
+  };
   proc.stdout!.on('data', (d: Buffer) => {
     s.buf = s.buf.length ? Buffer.concat([s.buf, d]) : d;
     // the mjpeg muxer writes whole JPEGs back to back; entropy-coded data never contains FF D9, so EOI ends a frame
@@ -52,14 +73,21 @@ function spawnSession(k: Key, t0: number): Session {
       if (a < 0) { s.buf = Buffer.alloc(0); break; }
       const b = s.buf.indexOf(EOI, a + 2);
       if (b < 0) { if (a > 0) s.buf = s.buf.subarray(a); break; }
-      s.frames.push(Buffer.from(s.buf.subarray(a, b + 2)));
+      s.jpgs.push(Buffer.from(s.buf.subarray(a, b + 2)));
       s.buf = s.buf.subarray(b + 2);
     }
-    // backpressure: a session runs at most a few frames ahead of the export
-    if (s.frames.length >= 6) proc.stdout!.pause();
-    wake();
+    pair();
   });
-  proc.stderr!.on('data', () => {});
+  proc.stderr!.on('data', (d: Buffer) => {
+    s.errBuf += d.toString();
+    const lines = s.errBuf.split('\n');
+    s.errBuf = lines.pop()!;
+    for (const l of lines) {
+      const m = /Parsed_showinfo.*\bpts_time:\s*(-?[\d.]+(?:e[-+]?\d+)?)/.exec(l);
+      if (m) s.times.push(Number(m[1]));
+    }
+    pair();
+  });
   const end = () => { s.ended = true; wake(); };
   proc.on('close', end);
   proc.on('error', end);
@@ -67,19 +95,14 @@ function spawnSession(k: Key, t0: number): Session {
   return s;
 }
 
-const keyOf = (k: Key) => `${k.file}|${k.w}x${k.h}@${k.rate}`;
-
-async function nextFrame(s: Session): Promise<Buffer | null> {
+/** next decoded frame, or null at the end of the file */
+async function peek(s: Session): Promise<Frame | null> {
   while (!s.frames.length) {
     if (s.ended) return null;
     s.proc.stdout!.resume();
     await new Promise<void>((r) => { s.waiter = r; });
   }
-  const f = s.frames.shift()!;
-  if (s.frames.length < 3) s.proc.stdout!.resume();
-  s.next++;
-  s.last = f;
-  return f;
+  return s.frames[0];
 }
 
 function close(s: Session) {
@@ -87,45 +110,47 @@ function close(s: Session) {
   try { s.proc.kill('SIGKILL'); } catch {}
 }
 
-/** frame of `file` showing source time t, as a JPEG no larger than w×h (aspect kept) */
-export function videoFrameAt(file: string, t: number, o: { w: number; h: number; rate: number }): Promise<Buffer> {
-  const k: Key = { file, w: Math.max(2, Math.round(o.w)), h: Math.max(2, Math.round(o.h)), rate: Math.max(1, Math.min(240, o.rate)) };
+/** a session can answer t if it has not gone past t yet and t is not far ahead of it */
+function canServe(s: Session, t: number) {
+  const at = s.cur ? s.cur.t : s.t0;
+  if (s.cur && t < s.cur.t - EPS) return false; // already showing a later frame
+  if (!s.cur && t < s.t0) return false;
+  return t - at <= SKIP_AHEAD_S;
+}
+
+/** frame of `file` a <video> would show at source time t, as a JPEG no larger than w×h (aspect kept) */
+export function videoFrameAt(file: string, t: number, o: { w: number; h: number; rate?: number }): Promise<Buffer> {
+  const k: Key = { file, w: Math.max(2, Math.round(o.w)), h: Math.max(2, Math.round(o.h)) };
   const key = keyOf(k);
   t = Math.max(0, t);
-  // a session already at or a little before this time (several exports / pages each keep their own position)
+  // the session closest behind t (several exports / pages each keep their own position)
   let best: Session | null = null, bestGap = Infinity;
   for (const s of sessions) {
-    if (s.key !== key) continue;
-    const idx = Math.round((t - s.t0) * k.rate);
-    const gap = idx - s.next; // frames to read through; -1 = the frame it gave last
-    if (gap < -1 || gap > SKIP_AHEAD_S * k.rate || (gap === -1 && !s.last)) continue;
+    if (s.key !== key || !canServe(s, t)) continue;
+    const gap = t - (s.cur ? s.cur.t : s.t0);
     if (gap < bestGap) { best = s; bestGap = gap; }
   }
   const s = best || (() => {
-    if (sessions.size >= MAX_SESSIONS) {
-      const lru = [...sessions].sort((a, b) => a.lastUsed - b.lastUsed)[0];
-      close(lru);
-    }
+    if (sessions.size >= MAX_SESSIONS) close([...sessions].sort((a, b) => a.lastUsed - b.lastUsed)[0]);
     return spawnSession(k, t);
   })();
   s.lastUsed = Date.now();
   // requests on one session run in order (two pages could ask for neighbouring frames at once)
   const run = s.chain.then(async () => {
-    const idx = Math.max(0, Math.round((t - s.t0) * k.rate));
-    if (idx === s.next - 1 && s.last) return s.last;
-    if (idx < s.next - 1) throw new Error('stale session');
-    let f: Buffer | null = s.last;
-    while (s.next <= idx) {
-      const n = await nextFrame(s);
-      if (!n) break; // past the end of the file: hold the last frame, as a <video> does
-      f = n;
+    if (!canServe(s, t)) throw new Error('stale session');
+    for (;;) {
+      const f = await peek(s);
+      if (!f || f.t > t + EPS) break; // end of file, or the next frame is still in the future
+      s.cur = f;
+      s.frames.shift();
+      if (s.frames.length < 4) s.proc.stdout!.resume();
     }
-    if (!f) {
-      // nothing decoded at all (t past the end): take the final frame of the file
-      if (t > 0.05) { const e = await lastFrameOf(k); if (e) return e; }
-      throw new Error('no frame decoded');
-    }
-    return f;
+    if (s.cur) return s.cur.jpg;
+    // nothing at or before t: t is before the first frame (show the first) or past the end (show the last)
+    const first = await peek(s);
+    if (first) return first.jpg;
+    if (t > 0.05) { const e = await lastFrameOf(k); if (e) return e; }
+    throw new Error('no frame decoded');
   });
   s.chain = run.catch(() => {});
   return run.catch(async (e) => {
