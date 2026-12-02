@@ -16,6 +16,7 @@ import { Storyboard } from './components/Storyboard';
 import { SceneStrip, useTimelineHotkey } from './components/SceneStrip';
 import { useTransportKeys } from './transportKeys';
 import { Teleprompter } from './components/Teleprompter';
+import { ExportPill, ExportProgress } from './components/ExportEta';
 import type { Project, Settings, Voice } from '../../shared/types';
 import { t, tn, LANGS, setLocale, useLocale, fmtNumber, type Lang } from './i18n';
 
@@ -207,7 +208,7 @@ function TopBar() {
       </div>
       <div className="row gap8 end">
         {running > 0 && <button className="agents-pill" onClick={() => setState({ sideTab: 'agent' })}><span className="pulse" />{tn(running, '{n} agent working', '{n} agents working')}</button>}
-        {job && <div className="tb-progress"><div style={{ width: `${Math.round(job.progress * 100)}%` }} /><span>{t('Export {p}%', { p: Math.round(job.progress * 100) })}</span></div>}
+        {job && <ExportPill job={job} onClick={() => setState({ dialog: 'export' })} />}
         <button className="btn sm accent" onClick={() => setState({ dialog: 'export' })}>{t('Export')}</button>
       </div>
     </header>
@@ -596,7 +597,7 @@ function ExportDialog() {
       {job && (
         <div className="col gap8">
           <div className="row between small"><span>{job.status === 'done' ? t('Done') : job.status === 'error' ? (isCancelled(job.error) ? t('Cancelled') : t('Error')) : t(job.stageKey || job.stage, job.stageParams)}</span><span className="mono">{Math.round(job.progress * 100)}%</span></div>
-          <div className="progress"><div style={{ width: `${job.progress * 100}%` }} /></div>
+          <ExportProgress job={job} />
           {job.error && !isCancelled(job.error) && <pre className="error-box xsmall">{job.error}</pre>}
           {job.output && /\.(mp4|webm)$/.test(job.output) && <video className="export-preview" src={`${projectBase()}/${job.output}`} controls />}
           {job.output && /\.gif$/.test(job.output) && <img className="export-preview" src={`${projectBase()}/${job.output}`} alt="" />}

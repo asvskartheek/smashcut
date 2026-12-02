@@ -1264,5 +1264,13 @@
   "Queue a message (Enter) · send now ⌘Enter · stop Esc": "Сообщение в очередь (Enter) · сейчас ⌘Enter · стоп Esc",
   "Stop the agent (Esc)": "Остановить агента (Esc)",
   "Queue — sent when the agent finishes (Enter)": "В очередь — уйдёт, когда агент закончит (Enter)",
-  "Agent stopped": "Агент остановлен"
+  "Agent stopped": "Агент остановлен",
+  "{s} s": "{s} с",
+  "{m} min {s} s": "{m} мин {s} с",
+  "{h} h {m} min": "{h} ч {m} мин",
+  "finishing…": "завершаем…",
+  "{d} left": "осталось {d}",
+  "estimating time left…": "оцениваем оставшееся время…",
+  "done at {time}": "готово в {time}",
+  "{d} elapsed": "прошло {d}"
 }

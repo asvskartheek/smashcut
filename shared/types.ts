@@ -384,6 +384,10 @@ export interface ExportJob {
   error?: string;
   from: number;
   to: number;
+  /** when the export started (epoch ms) */
+  startedAt?: number;
+  /** estimated finish time (epoch ms), from the recent render rate; absent until there is enough to measure */
+  etaAt?: number;
 }
 
 /** a curated real-world motion piece (link + our breakdown of the technique); see gallery/inspiration.json */

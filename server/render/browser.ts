@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { getSettings, moduleDir, BROWSERS_DIR } from '../config.ts';
 import { which } from '../bin.ts';
@@ -198,3 +198,26 @@ async function withPageOnce<T>(viewport: { width: number; height: number }, fn: 
 }
 
 export async function closeBrowser() { if (browserP) (await browserP.catch(() => null))?.close().catch(() => {}); }
+
+/**
+ * Memory the OS can hand out right now, in MB (Linux: MemAvailable; macOS: free + inactive + speculative + purgeable
+ * pages — os.freemem() there leaves out the reclaimable cache and reads near zero on a healthy Mac). Cached for 1 s.
+ */
+let memCache = { at: 0, mb: Infinity };
+export function availableMemoryMB(): number {
+  if (Date.now() - memCache.at < 1000) return memCache.mb;
+  let mb = os.freemem() / 2 ** 20;
+  try {
+    if (process.platform === 'linux') {
+      const m = /MemAvailable:\s+(\d+) kB/.exec(fs.readFileSync('/proc/meminfo', 'utf8'));
+      if (m) mb = Number(m[1]) / 1024;
+    } else if (process.platform === 'darwin') {
+      const out = execFileSync('vm_stat', { timeout: 1000 }).toString();
+      const page = Number(/page size of (\d+) bytes/.exec(out)?.[1] || 16384);
+      const pages = (k: string) => Number(new RegExp(`Pages ${k}:\\s+(\\d+)`).exec(out)?.[1] || 0);
+      mb = ((pages('free') + pages('inactive') + pages('speculative') + pages('purgeable')) * page) / 2 ** 20;
+    }
+  } catch {}
+  memCache = { at: Date.now(), mb };
+  return mb;
+}

@@ -2,6 +2,7 @@ import sharp from 'sharp';
 import { msg, fill } from '../i18n.ts';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { spawn } from 'node:child_process';
 import type { ExportJob, Item, Project } from '../../shared/types.ts';
 import { cur, pbase } from '../project.ts';
@@ -10,7 +11,7 @@ import { nid, slug, sha1, runOk } from '../util.ts';
 import { bin, filterComplexFileArgs } from '../bin.ts';
 import { BASE_URL, getSettings } from '../config.ts';
 
-import { withPage } from './browser.ts';
+import { withPage, availableMemoryMB } from './browser.ts';
 import { renderMusic } from './music.ts';
 
 
@@ -196,7 +197,7 @@ export function startExport(opts: ExportOptions = {}): ExportJob {
   const end = Math.max(0, ...p.items.map((i) => i.start + i.duration));
   const from = Math.max(0, opts.from ?? 0);
   const to = Math.min(opts.to ?? (end || p.duration), end || p.duration);
-  const job: ExportJob = { id: nid(), project: store.id, status: 'running', progress: 0, stage: 'preparing', stageKey: 'preparing', from, to };
+  const job: ExportJob = { id: nid(), project: store.id, status: 'running', progress: 0, stage: 'preparing', stageKey: 'preparing', from, to, startedAt: Date.now() };
   jobs.set(job.id, job);
   const signal = { aborted: false, pages: new Set() } as { aborted: boolean; kill?: () => void; pages: Set<{ close: () => Promise<void> }> };
   aborts.set(job.id, signal);
@@ -208,8 +209,9 @@ export function startExport(opts: ExportOptions = {}): ExportJob {
   fs.writeFileSync(activeFile, JSON.stringify({ ...opts, from, to }));
   (async () => {
     try {
-      job.output = await exportRange({ ...opts, from, to, name: opts.name || p.name }, (stage, prog, params) => { job.stage = fill(stage, params); job.stageKey = stage; job.stageParams = params; job.progress = prog; emit(); }, signal);
-      job.status = 'done'; job.progress = 1; job.stage = 'done'; job.stageKey = 'done'; job.stageParams = undefined;
+      const eta = etaTracker();
+      job.output = await exportRange({ ...opts, from, to, name: opts.name || p.name }, (stage, prog, params) => { job.stage = fill(stage, params); job.stageKey = stage; job.stageParams = params; job.progress = prog; job.etaAt = eta(prog); emit(); }, signal);
+      job.status = 'done'; job.progress = 1; job.etaAt = undefined; job.stage = 'done'; job.stageKey = 'done'; job.stageParams = undefined;
     } catch (e) {
       job.status = 'error';
       job.error = signal.aborted ? 'Cancelled' : (e as Error).message.slice(-2000);
@@ -219,6 +221,27 @@ export function startExport(opts: ExportOptions = {}): ExportJob {
     emit();
   })();
   return job;
+}
+
+/**
+ * Finish-time estimate from progress samples: the rate over the last ~20 s (so it follows the render slowing down
+ * on heavy scenes or speeding up past them), blended with the rate since the first frame for stability.
+ * Nothing until 5 s of frames and 5 % progress have been seen — the first frames include page boot.
+ */
+function etaTracker() {
+  const samples: { t: number; p: number }[] = [];
+  let first: { t: number; p: number } | null = null;
+  return (prog: number): number | undefined => {
+    const now = Date.now();
+    if (prog < 0.04) return undefined;
+    first ??= { t: now, p: prog };
+    samples.push({ t: now, p: prog });
+    while (samples.length > 2 && now - samples[0].t > 20_000) samples.shift();
+    if (now - first.t < 5000 || prog - first.p < 0.05) return undefined;
+    const rate = (a: { t: number; p: number }) => (prog - a.p) / Math.max(1, now - a.t);
+    const r = 0.6 * rate(samples[0]) + 0.4 * rate(first);
+    return r > 0 ? Math.round(now + (1 - prog) / r) : undefined;
+  };
 }
 
 /** resume an export that was running when the editor stopped */
@@ -233,6 +256,10 @@ export function resumeExport() {
 }
 
 const QUALITY = { high: 15, standard: 19, small: 26 } as const;
+/** longest export segment (seconds of output): one renderer page + one encoder each */
+const SEGMENT_S = 8;
+/** below this much available memory, extra render pages wait for a running one to finish */
+const MIN_FREE_MB = 1200;
 
 export async function exportRange(o: ExportOptions & { from: number; to: number; name: string }, progress: (stage: string, p: number, params?: Record<string, string | number>) => void = () => {}, signal: { aborted: boolean; kill?: () => void; pages?: Set<{ close: () => Promise<void> }> } = { aborted: false }): Promise<string> {
   const store = cur();
@@ -247,65 +274,120 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
   const fps = p.fps;
   const check = () => { if (signal.aborted) throw new Error('cancelled'); };
 
-  // 1) music + video frames
+  // 1) music
   progress('music', 0.02);
   const inWin = (it: Item) => it.start < to && it.start + it.duration > from;
   for (const it of p.items.filter((i) => i.kind === 'music' && inWin(i))) { check(); await renderMusic(it.ref); }
-  progress('video frames', 0.04);
-  const manifestId = await makeManifest(from, to, { transparent: alphaOut });
   check();
 
-  // 2) compose every frame with the editor's own Player (parallel pages, resumable)
-  const total = Math.max(1, Math.round(D * fps)) * N;
-  const ext = alphaOut || format === 'gif' ? 'png' : 'jpg';
-  const workDir = store.p('.studio', 'cache', 'composite', sha1(JSON.stringify({ from, to, N, alphaOut, ext, p: JSON.stringify(p), m: manifests.get(manifestId)?.frames, design: fs.existsSync(store.p('design.json')) ? fs.readFileSync(store.p('design.json'), 'utf8') : '' })));
+  // 2) render + encode in segments. Each segment is a short time window: its renderer page mounts only the layers
+  // of that window (a page holding the whole timeline took ~1.3 GB), and its frames go straight into an encoder
+  // (no JPEG dump on disk, and encoding overlaps rendering instead of running after it). Finished segments stay in
+  // the cache, so an interrupted export resumes at the first unfinished one.
+  const outFrames = Math.max(1, Math.round(D * fps));
+  const total = outFrames * N;
+  const workers = Math.max(1, getSettings().renderWorkers);
+  const segLen = Math.max(1, Math.min(Math.ceil(outFrames / workers), Math.round(SEGMENT_S * fps)));
+  const segs: [number, number][] = [];
+  for (let a = 0; a < outFrames; a += segLen) segs.push([a, Math.min(outFrames, a + segLen)]);
+  const pngIn = alphaOut || format === 'gif';
+  const workDir = store.p('.studio', 'cache', 'segments', sha1(JSON.stringify({ v: 2, from, to, N, alphaOut, format, q: o.quality, scale, p: JSON.stringify(p), design: fs.existsSync(store.p('design.json')) ? fs.readFileSync(store.p('design.json'), 'utf8') : '' })));
   fs.mkdirSync(workDir, { recursive: true });
   const timeOf = (j: number) => from + Math.floor(j / N) / fps + (N > 1 ? ((j % N) / N) * (shutter / fps) : 0);
-  const workers = Math.max(1, getSettings().renderWorkers);
-  const chunk = Math.ceil(total / workers);
-  let done = 0;
-  const report = () => progress(N > 1 ? 'frames {done}/{total} (motion blur ×{n})' : 'frames {done}/{total}', 0.06 + 0.64 * (done / total), { done, total, n: N });
-  const renderChunk = async (a: number, b: number, attempt = 0): Promise<void> => {
-    let s0 = a;
-    while (s0 < b && fs.existsSync(path.join(workDir, `${String(s0).padStart(6, '0')}.${ext}`))) { s0++; if (attempt === 0) done++; }
-    if (s0 >= b) return;
-    try {
-      await withRenderer(manifestId, { width: p.width, height: p.height }, async (seek, grab) => {
-        for (let j = s0; j < b; j++) {
-          check();
-          await seek(timeOf(j));
-          const buf = await grab(ext === 'png' ? 'png' : 'jpeg');
-          const f = path.join(workDir, `${String(j).padStart(6, '0')}.${ext}`);
-          fs.writeFileSync(f + '.tmp', buf);
-          fs.renameSync(f + '.tmp', f);
-          done++;
-          if (done % 5 === 0) report();
-        }
-      }, (pg) => { (signal.pages ??= new Set()).add(pg); if (signal.aborted) pg.close().catch(() => {}); });
-    } catch (e) {
-      if (signal.aborted) throw new Error('cancelled'); // the page was closed by cancel
-      if ((e as Error).message === 'cancelled' || attempt >= 2) throw e;
-      return renderChunk(a, b, attempt + 1);
-    }
-  };
-  await Promise.all(Array.from({ length: workers }, (_, w) => renderChunk(w * chunk, Math.min(total, (w + 1) * chunk))));
-  manifests.delete(manifestId);
-  check();
+  const segFile = (i: number) => path.join(workDir, `seg-${String(i).padStart(5, '0')}.mkv`);
 
-  // 3) encode (+ audio mix with fades)
-  progress('encoding', 0.72);
-  const args: string[] = ['-y', '-v', 'error', '-progress', 'pipe:1', '-nostats'];
-  const filters: string[] = [];
-  args.push('-framerate', String(fps * N), '-start_number', '0', '-i', path.join(workDir, `%06d.${ext}`));
-  let v = '[0:v]format=rgba';
-  if (N > 1) v += `${alphaOut ? ',premultiply=inplace=1' : ''},tmix=frames=${N},select='eq(mod(n\\,${N})\\,${N - 1})'${alphaOut ? ',unpremultiply=inplace=1' : ''},setpts=PTS-STARTPTS,fps=${fps}`;
+  let v = 'format=rgba';
+  if (N > 1) v += `${alphaOut ? ',premultiply=inplace=1' : ''},tmix=frames=${N},select='eq(mod(n\\,${N})\\,${N - 1})'${alphaOut ? ',unpremultiply=inplace=1' : ''},setpts=N/(${fps}*TB)`; // retime the kept frames (an fps= filter here dropped the last one)
   const outW = Math.round((p.width * scale) / 2) * 2, outH = Math.round((p.height * scale) / 2) * 2;
   if (scale !== 1) v += `,scale=${outW}:${outH}:flags=lanczos`;
   const tags709 = ',setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv';
-  if (format === 'mp4') filters.push(`${v},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p${tags709}[vout]`);
-  else if (format === 'prores') filters.push(`${v},scale=out_color_matrix=bt709:out_range=tv,format=${alphaOut ? 'yuva444p10le' : 'yuv422p10le'}${tags709}[vout]`);
-  else if (format === 'webm') filters.push(`${v},scale=out_color_matrix=bt709:out_range=tv,format=${alphaOut ? 'yuva420p' : 'yuv420p'}${tags709}[vout]`);
-  else filters.push(`${v},fps=${Math.min(fps, 20)},split[g1][g2];[g1]palettegen=stats_mode=diff:max_colors=256[pal];[g2][pal]paletteuse=dither=sierra2_4a:diff_mode=rectangle[vout]`);
+  const tags = ['-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv'];
+  // encoders share the CPU with the renderer pages and only need to keep up with one page (~3–10 fps): x264 runs
+  // single-threaded with a short lookahead (~235 MB instead of ~550 MB at 1080p, still ~35 fps); others get a few threads
+  const threads = String(Math.max(1, Math.floor(os.cpus().length / workers)));
+  let segVf: string, segCodec: string[];
+  if (format === 'mp4') { segVf = `${v},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p${tags709}`; segCodec = ['-c:v', 'libx264', '-preset', o.quality === 'small' ? 'medium' : 'slow', '-crf', String(QUALITY[o.quality || 'standard']), '-profile:v', 'high', '-threads', '1', '-x264-params', 'rc-lookahead=10', ...tags]; }
+  else if (format === 'prores') { segVf = `${v},scale=out_color_matrix=bt709:out_range=tv,format=${alphaOut ? 'yuva444p10le' : 'yuv422p10le'}${tags709}`; segCodec = ['-c:v', 'prores_ks', '-profile:v', alphaOut ? '4444' : '3', '-vendor', 'apl0', ...(alphaOut ? ['-alpha_bits', '16'] : []), '-threads', threads, ...tags]; }
+  else if (format === 'webm') { segVf = `${v},scale=out_color_matrix=bt709:out_range=tv,format=${alphaOut ? 'yuva420p' : 'yuv420p'}${tags709}`; segCodec = ['-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', String(o.quality === 'small' ? 38 : o.quality === 'high' ? 24 : 30), '-row-mt', '1', '-deadline', 'good', '-cpu-used', '2', '-threads', threads, ...(alphaOut ? ['-auto-alt-ref', '0'] : []), ...tags]; }
+  else { segVf = v; segCodec = ['-c:v', 'ffv1', '-threads', threads]; } // gif: lossless segments, the palette is built over the whole clip at the end
+
+  const encoders = new Set<ReturnType<typeof spawn>>();
+  signal.kill = () => { for (const e of encoders) e.kill('SIGKILL'); };
+  const startEncoder = (file: string) => {
+    const part = file.replace(/\.mkv$/, '.part.mkv');
+    const proc = spawn(bin('ffmpeg'), ['-y', '-v', 'error', '-threads', '1', '-filter_threads', '1', '-f', 'image2pipe', '-framerate', String(fps * N), '-c:v', pngIn ? 'png' : 'mjpeg', '-i', 'pipe:0', '-vf', segVf, ...segCodec, '-r', String(fps), '-an', part]);
+    encoders.add(proc);
+    let err = '';
+    proc.stderr.on('data', (d) => (err += d));
+    proc.stdin.on('error', () => {}); // a dead encoder surfaces through its exit code
+    const closed = new Promise<number | null>((r) => { proc.on('close', (code) => { encoders.delete(proc); r(code); }); proc.on('error', () => r(-1)); });
+    return {
+      write: (buf: Buffer) => new Promise<void>((r) => { if (proc.stdin.write(buf)) r(); else proc.stdin.once('drain', () => r()); }),
+      finish: async () => {
+        proc.stdin.end();
+        const code = await closed;
+        if (code !== 0) throw new Error(signal.aborted ? 'cancelled' : 'ffmpeg failed: ' + err.slice(-3000));
+        fs.renameSync(part, file);
+      },
+      kill: () => { proc.kill('SIGKILL'); fs.rmSync(part, { force: true }); },
+    };
+  };
+
+  let done = 0;
+  let failed: Error | null = null;
+  const report = () => progress(N > 1 ? 'frames {done}/{total} (motion blur ×{n})' : 'frames {done}/{total}', 0.04 + 0.92 * (done / total), { done, total, n: N });
+  const renderSegment = async (i: number, attempt = 0): Promise<void> => {
+    const [a, b] = segs[i];
+    const file = segFile(i);
+    if (fs.existsSync(file)) { done += (b - a) * N; report(); return; }
+    const manifestId = await makeManifest(timeOf(a * N), timeOf(b * N - 1) + 1 / fps, { transparent: alphaOut });
+    const enc = startEncoder(file);
+    let rendered = 0;
+    try {
+      await withRenderer(manifestId, { width: p.width, height: p.height }, async (seek, grab) => {
+        for (let j = a * N; j < b * N; j++) {
+          check();
+          await seek(timeOf(j));
+          await enc.write(await grab(pngIn ? 'png' : 'jpeg'));
+          rendered++; done++;
+          if (done % 5 === 0) report();
+        }
+      }, (pg) => { (signal.pages ??= new Set()).add(pg); if (signal.aborted) pg.close().catch(() => {}); });
+      await enc.finish();
+    } catch (e) {
+      enc.kill();
+      done -= rendered;
+      if (signal.aborted) throw new Error('cancelled'); // the page was closed by cancel
+      if ((e as Error).message === 'cancelled' || failed || attempt >= 2) throw e;
+      return renderSegment(i, attempt + 1);
+    } finally { manifests.delete(manifestId); }
+  };
+  // a pool of renderWorkers pages takes segments in timeline order; a worker beyond the first waits while the machine
+  // is short of memory, so a small laptop renders on fewer pages instead of swapping
+  let next = 0, active = 0;
+  const worker = async (w: number) => {
+    while (!failed && next < segs.length) {
+      if (w > 0) while (active > 0 && availableMemoryMB() < MIN_FREE_MB) { check(); await new Promise((r) => setTimeout(r, 500)); }
+      const i = next++;
+      if (i >= segs.length) return;
+      active++;
+      try { await renderSegment(i); } catch (e) { failed ??= e as Error; signal.kill?.(); throw e; } finally { active--; }
+    }
+  };
+  report();
+  const results = await Promise.allSettled(Array.from({ length: Math.min(workers, segs.length) }, (_, w) => worker(w)));
+  if (failed) throw signal.aborted ? new Error('cancelled') : failed;
+  const rej = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
+  if (rej) throw rej.reason;
+  check();
+
+  // 3) join the segments (stream copy) + audio mix with fades
+  progress('encoding', 0.96);
+  const listFile = path.join(workDir, 'segments.txt');
+  fs.writeFileSync(listFile, segs.map((_, i) => `file '${segFile(i).replace(/'/g, "'\\''")}'`).join('\n'));
+  const args: string[] = ['-y', '-v', 'error', '-progress', 'pipe:1', '-nostats', '-f', 'concat', '-safe', '0', '-i', listFile];
+  const filters: string[] = [];
+  if (format === 'gif') filters.push(`[0:v]fps=${Math.min(fps, 20)},split[g1][g2];[g1]palettegen=stats_mode=diff:max_colors=256[pal];[g2][pal]paletteuse=dither=sierra2_4a:diff_mode=rectangle[vout]`);
 
   let n = 1;
   const audioIns: string[] = [];
@@ -340,13 +422,12 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
   const out = path.join(outDir, `${slug(o.name)}-${stamp}${alphaOut ? '-alpha' : ''}.${oext}`);
   const filterFile = path.join(store.p('.studio'), `filter-${nid()}.txt`);
   fs.writeFileSync(filterFile, filters.join(';\n'));
-  args.push(...filterComplexFileArgs(filterFile), '-map', '[vout]');
-  if (format !== 'gif') args.push('-map', '[aout]');
-  const tags = ['-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv'];
-  if (format === 'mp4') args.push('-c:v', 'libx264', '-preset', o.quality === 'small' ? 'medium' : 'slow', '-crf', String(QUALITY[o.quality || 'standard']), '-profile:v', 'high', ...tags, '-r', String(fps), '-c:a', 'aac', '-b:a', '256k', '-movflags', '+faststart');
-  if (format === 'prores') args.push('-c:v', 'prores_ks', '-profile:v', alphaOut ? '4444' : '3', '-vendor', 'apl0', ...(alphaOut ? ['-alpha_bits', '16'] : []), ...tags, '-r', String(fps), '-c:a', 'pcm_s16le');
-  if (format === 'webm') args.push('-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', String(o.quality === 'small' ? 38 : o.quality === 'high' ? 24 : 30), '-row-mt', '1', '-deadline', 'good', '-cpu-used', '2', ...(alphaOut ? ['-auto-alt-ref', '0'] : []), ...tags, '-r', String(fps), '-c:a', 'libopus', '-b:a', '192k');
-  if (format === 'gif') args.push('-loop', '0');
+  args.push(...filterComplexFileArgs(filterFile));
+  if (format === 'gif') args.push('-map', '[vout]', '-loop', '0');
+  else args.push('-map', '0:v', '-c:v', 'copy', '-map', '[aout]');
+  if (format === 'mp4') args.push('-c:a', 'aac', '-b:a', '256k', '-movflags', '+faststart');
+  if (format === 'prores') args.push('-c:a', 'pcm_s16le');
+  if (format === 'webm') args.push('-c:a', 'libopus', '-b:a', '192k');
   args.push('-t', D.toFixed(3), out);
 
   await new Promise<void>((resolve, reject) => {
@@ -356,7 +437,7 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
     proc.stderr.on('data', (d) => (err += d));
     proc.stdout.on('data', (d) => {
       const m = /out_time_ms=(\d+)/.exec(String(d));
-      if (m) progress('encoding', 0.72 + 0.28 * Math.min(1, Number(m[1]) / 1e6 / D));
+      if (m) progress('encoding', 0.96 + 0.04 * Math.min(1, Number(m[1]) / 1e6 / D));
     });
     proc.on('error', reject);
     proc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(signal.aborted ? 'cancelled' : 'ffmpeg failed: ' + err.slice(-3000)))));
