@@ -470,9 +470,18 @@
     if (v.loop && dur > 0 && isFinite(dur)) target = target % dur;
     if (v.__studioT === target && v.__studioFrame) return;
     const url = '/api/render/vframe?src=' + encodeURIComponent(src) + '&t=' + target.toFixed(4) + '&w=' + studio.width + '&h=' + studio.height + '&r=' + studio.fps;
+    // fetched once into a blob: URL, so the poster swaps synchronously to an already-decoded image (a plain URL is
+    // fetched again by the poster loader and could paint a frame late)
     const img = new Image();
-    img.src = url;
-    try { await img.decode(); } catch (e) {
+    let blobUrl = null;
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error('frame ' + r.status);
+      blobUrl = URL.createObjectURL(await r.blob());
+      img.src = blobUrl;
+      await img.decode();
+    } catch (e) {
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
       // the editor cannot decode this one: fall back to the browser's own seek
       v.__studioFrames = false;
       v.__studioSrc = null;
@@ -480,9 +489,12 @@
       v.src = src;
       return seekVideos.fallback(v, target);
     }
+    const prev = v.__studioBlob;
     v.__studioFrame = img;
     v.__studioT = target;
-    v.poster = url;
+    v.__studioBlob = blobUrl;
+    v.poster = blobUrl;
+    if (prev) nativeTimeout(() => URL.revokeObjectURL(prev), 1000);
     try { v.dispatchEvent(new Event('seeked')); } catch (e) {}
   }
   seekVideos.fallback = (v, target) => new Promise((r) => {
