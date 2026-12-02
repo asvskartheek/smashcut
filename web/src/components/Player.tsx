@@ -28,6 +28,9 @@ export function Player({ project, frames, renderMode }: { project: Project; fram
     }
     return out;
   }, [project]);
+  // only layers near the playhead are mounted (render mode mounts all: export frames wait for every clip)
+  const near = useNearItems(layers, !!renderMode);
+  const selectedId = useStore((s) => s.selectedItemId);
   const hiddenTracks = new Set(project.tracks.filter((t) => t.hidden).map((t) => t.id));
   const mutedTracks = new Set(project.tracks.filter((t) => t.muted).map((t) => t.id));
   const audioItems = renderMode ? [] : project.items.filter((i) => {
@@ -40,7 +43,7 @@ export function Player({ project, frames, renderMode }: { project: Project; fram
     <div className="player-frame" style={{ width: project.width, height: project.height, background: project.background }}>
       {layers.map((it) => (
         <FxLayer key={it.id} item={it} project={project} seed={seedOf(it.id)} hidden={hiddenTracks.has(it.track)}>
-          {it.kind === 'clip'
+          {!renderMode && !near.has(it.id) && it.id !== selectedId ? null : it.kind === 'clip'
             ? <ClipLayer item={it} version={renderMode ? 0 : fileVersion[it.ref] || 0} project={project} renderMode={renderMode} />
             : isImage(it.ref)
               ? <ImageLayer item={it} />
@@ -60,6 +63,25 @@ export function Player({ project, frames, renderMode }: { project: Project; fram
 }
 
 const isActive = (it: Item, t: number) => t >= it.start && t < it.start + it.duration;
+
+/** seconds around an item in which it stays loaded: ahead so it is ready when the playhead reaches it, behind for scrubbing back */
+const PRELOAD_AHEAD = 8, KEEP_BEHIND = 3;
+/**
+ * Ids of the layers worth keeping mounted at the current playhead. Every clip used to be a live iframe all the time
+ * (a 20-scene video = 20 pages, several with WebGL, all seeked on every frame) — the main cost of the editor on a laptop.
+ * Re-renders only when the set changes, not on every frame.
+ */
+function useNearItems(items: Item[], all: boolean): Set<string> {
+  const compute = (t: number) => items.filter((it) => t >= it.start - PRELOAD_AHEAD && t < it.start + it.duration + KEEP_BEHIND).map((it) => it.id).join(',');
+  const [key, setKey] = useState(() => (all ? '' : compute(time.get())));
+  useEffect(() => {
+    if (all) return;
+    const on = (t: number) => { const k = compute(t); setKey((prev) => (prev === k ? prev : k)); };
+    on(time.get());
+    return time.sub(on);
+  }, [items, all]);
+  return useMemo(() => new Set(key ? key.split(',') : []), [key]);
+}
 /** stable per-item seed (grain, glitch): must not depend on which layers happen to be mounted */
 const seedOf = (id: string) => { let h = 2166136261; for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619); return (h >>> 0) % 100000 + 1; };
 
@@ -245,7 +267,11 @@ function ClipFrame({ v, item, project, visible, onReady }: { v: number; item: It
     return time.sub(onT);
   }, [item.start, item.in, item.duration]);
 
-  useEffect(() => { if (visible && ref.current) clipFrames.set(item.id, ref.current); }, [visible, item.id]);
+  useEffect(() => {
+    const el = ref.current;
+    if (visible && el) clipFrames.set(item.id, el);
+    return () => { if (el && clipFrames.get(item.id) === el) clipFrames.delete(item.id); };
+  }, [visible, item.id]);
   return <iframe ref={ref} className="layer clip-layer" src={src} title={item.ref} style={{ visibility: visible ? 'inherit' : 'hidden' }} />;
 }
 

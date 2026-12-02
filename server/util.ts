@@ -25,20 +25,43 @@ export async function runOk(cmd: string, args: string[], opts: Parameters<typeof
   return r;
 }
 
+/**
+ * Content hash of a folder (cache keys of renders and previews). The content is read only when the folder changed:
+ * a cheap walk of names, sizes and mtimes decides whether the last hash still holds — hashing every file on every
+ * thumbnail / preview / frame request used to block the server.
+ */
+const dirHashes = new Map<string, { sig: string; hash: string }>();
 export function hashDir(dir: string, extra = ''): string {
-  const h = crypto.createHash('sha1');
+  const files: { rel: string; abs: string }[] = [];
+  const sig = crypto.createHash('sha1');
   const walk = (d: string) => {
-    if (!fs.existsSync(d)) return;
-    for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    let ents: fs.Dirent[];
+    try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of ents.sort((a, b) => a.name.localeCompare(b.name))) {
       if (e.name.startsWith('preview.')) continue;
       const p = path.join(d, e.name);
       if (e.isDirectory()) walk(p);
-      else { h.update(path.relative(dir, p)); h.update(fs.readFileSync(p)); }
+      else {
+        const rel = path.relative(dir, p);
+        files.push({ rel, abs: p });
+        try { const st = fs.statSync(p); sig.update(`${rel}\0${st.size}\0${st.mtimeMs}\0`); } catch { sig.update(rel); }
+      }
     }
   };
   walk(dir);
-  h.update(extra);
-  return h.digest('hex').slice(0, 16);
+  const s = sig.digest('hex');
+  // same digest as before the memo (content, then `extra`), so existing render caches stay valid
+  const key = dir + '\0' + extra;
+  let hit = dirHashes.get(key);
+  if (!hit || hit.sig !== s) {
+    const h = crypto.createHash('sha1');
+    for (const f of files) { h.update(f.rel); try { h.update(fs.readFileSync(f.abs)); } catch {} }
+    h.update(extra);
+    hit = { sig: s, hash: h.digest('hex').slice(0, 16) };
+    dirHashes.set(key, hit);
+    if (dirHashes.size > 2000) dirHashes.delete(dirHashes.keys().next().value!);
+  }
+  return hit.hash;
 }
 export const sha1 = (s: string) => crypto.createHash('sha1').update(s).digest('hex').slice(0, 16);
 

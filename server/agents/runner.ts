@@ -25,7 +25,15 @@ const inTask = <T>(t: Task | string, fn: () => T): T => { const s = owner.get(ty
 export function taskProject(taskId: string) { return owner.get(taskId); }
 
 function taskFile(id: string) { return (owner.get(id) || cur()).p('.studio', 'tasks', id + '.json'); }
-function persist(t: Task) { if (owner.has(t.id) || hasProject()) writeJson(taskFile(t.id), t); }
+/** events kept per task (the chat shows the last 400): long sessions used to grow the task file without bound, and it is rewritten every second while the agent works */
+const MAX_EVENTS = 1500;
+function persist(t: Task) {
+  if (!(owner.has(t.id) || hasProject())) return;
+  if (t.events.length > MAX_EVENTS) t.events.splice(0, t.events.length - MAX_EVENTS);
+  // compact JSON: the pretty-printed file was several times larger and took longer to write (synchronously)
+  const f = taskFile(t.id);
+  try { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f + '.tmp', JSON.stringify(t)); fs.renameSync(f + '.tmp', f); } catch (e) { console.error('task save', t.id, (e as Error).message); }
+}
 const alive = (pid?: number) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === 'EPERM'; } };
 function emitTask(t: Task) { persist(t); inTask(t, () => bus.send({ type: 'task', task: { ...t, events: t.events.slice(-400) } })); }
 function pushEvent(t: Task, ev: Omit<AgentEvent, 't'>) {

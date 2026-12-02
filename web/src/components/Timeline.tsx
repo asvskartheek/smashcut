@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Item, Project, Track } from '../../../shared/types';
-import { useStore, usePlayhead, setState, getState, actions, seek, time, projectEnd, api, fmtTime, notify, projectBase } from '../store';
+import { useStore, setState, getState, actions, seek, time, projectEnd, api, fmtTime, notify, projectBase } from '../store';
 import { Icon } from './Icon';
 import { applyTransition } from './FxLibrary';
 import { t } from '../i18n';
@@ -254,9 +254,15 @@ export function Timeline({ project }: { project: Project }) {
 /** default track names are stored in English ("Graphics 2"); show them in the UI language, keep custom names as typed */
 const trackLabel = (name: string) => name.replace(/^(Graphics|Video|Audio|Music)(?=$| \d+$)/, (w) => t(w));
 
+/** moved straight in the DOM on every tick: no React render 60 times a second while playing */
 function Playhead({ zoom }: { zoom: number }) {
-  const t = usePlayhead();
-  return <div className="tl-playhead" style={{ left: HEADER_W + t * zoom }} />;
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const move = (t: number) => { if (ref.current) ref.current.style.left = `${HEADER_W + t * zoom}px`; };
+    move(time.get());
+    return time.sub(move);
+  }, [zoom]);
+  return <div ref={ref} className="tl-playhead" style={{ left: HEADER_W + time.get() * zoom }} />;
 }
 
 function TlItem({ item, zoom, selected, dragging, onDown }: { item: Item; zoom: number; selected: boolean; dragging: boolean; onDown: (e: React.PointerEvent, mode: 'move' | 'left' | 'right') => void }) {

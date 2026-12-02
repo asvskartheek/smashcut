@@ -1,8 +1,10 @@
 # Inspiration mini-scenes
 
-Every entry of `gallery/inspiration.json` has a folder here with **our own mini-scene**: a tiny clip that re-creates
+Featured entries of `gallery/inspiration.json` have a folder here with **our own mini-scene**: a tiny clip that re-creates
 the ONE technique we borrow from the piece (`take`), in a neutral look — never the piece itself, its brand, copy or footage.
-An entry without a folder here is not listed: the preview is the point of the gallery.
+Featured entries are listed first. The rest of the library (no `take`/`demo`) is listed with the official cover
+(downloaded once into `~/.smashcut/inspiration`), its techniques and our breakdown. Give an older entry a `take` and a
+mini-scene to feature it; keep its old id in `aka` if it changes, so references saved in projects keep working.
 
 ## Add an example
 
@@ -25,4 +27,4 @@ An entry without a folder here is not listed: the preview is the point of the ga
 - **Neutral.** Shared palette, no logos, product names, real people or copy from the piece. Words on screen are generic.
 - **Deterministic.** Drive everything from `render(t)` or the GSAP timeline `tl` — no timers, no `Math.random()` outside setup.
 
-`npm test` renders every mini-scene and fails if one throws or an entry has none.
+`npm test` renders every mini-scene and fails if one throws, or if an entry with a `take` has no mini-scene.

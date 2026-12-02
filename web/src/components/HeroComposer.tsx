@@ -60,7 +60,8 @@ export function HeroComposer({ mode }: { mode: 'home' | 'project' }) {
   const picks = useMemo(() => {
     // a varied first row: one per category, then the rest
     const seen = new Set<string>(); const first: Inspiration[] = [], rest: Inspiration[] = [];
-    for (const x of insp) (seen.has(x.category) ? rest : (seen.add(x.category), first)).push(x);
+    // the home strip shows the featured pieces (our looping mini-scene of what we take); the full library is in the Library
+    for (const x of insp.filter((y) => y.take)) (seen.has(x.category) ? rest : (seen.add(x.category), first)).push(x);
     return [...first, ...rest].slice(0, 18);
   }, [insp]);
 
@@ -167,7 +168,7 @@ export function HeroComposer({ mode }: { mode: 'home' | 'project' }) {
             {picks.map((x) => {
               const on = refs.some((r) => r.key === 'i:' + x.id);
               return (
-                <button key={x.id} className={'hero-insp-tile' + (on ? ' on' : '')} onClick={() => toggleInsp(x)} title={`${t(x.take)} — ${x.title}, ${x.by}`}>
+                <button key={x.id} className={'hero-insp-tile' + (on ? ' on' : '')} onClick={() => toggleInsp(x)} title={`${x.take ? t(x.take) + ' — ' : ''}${x.title}, ${x.by}`}>
                   <InspoPreview x={x} />
                   {on && <span className="hero-insp-check"><Icon name="check" size={12} /></span>}
                 </button>
