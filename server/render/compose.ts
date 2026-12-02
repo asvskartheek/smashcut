@@ -3,7 +3,7 @@ import { msg, fill } from '../i18n.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import type { ExportJob, Item, Project } from '../../shared/types.ts';
 import { cur, pbase } from '../project.ts';
 import { bus } from '../bus.ts';
@@ -14,7 +14,7 @@ import { BASE_URL, getSettings } from '../config.ts';
 import { withPage, availableMemoryMB } from './browser.ts';
 import { renderMusic } from './music.ts';
 import { pickH264, h264Args, type H264Encoder } from './encoders.ts';
-import { makePlanner, footageGraph, probeFootage, type FrameKind } from './fastpath.ts';
+import { makePlanner, footageGraph, probeFootage, pickFrames, PRE_ROLL_S, type FrameKind } from './fastpath.ts';
 
 
 const VISUAL = new Set(['video', 'graphics']);
@@ -239,6 +239,9 @@ function etaTracker() {
 export function resumeExport() {
   const f = cur().p('.studio', 'exports', 'active.json');
   if (!fs.existsSync(f)) return null;
+  // the editor resumes after probing the project's media on open: an export started meanwhile is the one active.json
+  // describes, not one to start a second time (two exports of the same range race on the same segment files)
+  if (getJobs().some((j) => j.status === 'running')) return null;
   try {
     const opts = JSON.parse(fs.readFileSync(f, 'utf8'));
     bus.send({ type: 'notice', level: 'info', ...msg('Resuming the export interrupted by a restart (finished frames come from the cache)') });
@@ -252,6 +255,8 @@ const SEGMENT_S = 8;
 const SEGMENT_ATTEMPTS = 5;
 /** longest a single frame may take (seek + capture) before its page is treated as hung */
 const FRAME_TIMEOUT_MS = Number(process.env.STUDIO_FRAME_TIMEOUT_MS) || 180_000;
+/** longest a renderer page may take to come up (browser launch, page load, every clip booted) */
+const STARTUP_TIMEOUT_MS = 240_000;
 /** below this much available memory, extra render pages wait for a running one to finish */
 const MIN_FREE_MB = 1200;
 /** longest footage-only segment (no page, so no page memory: longer segments amortise the decoder's seek) */
@@ -340,7 +345,7 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
   for (const sg of segs) kindFrames[sg.kind] += sg.b - sg.a;
   console.log(`  export: ${outFrames} frames in ${segs.length} segments — ${kindFrames.direct} footage only (ffmpeg), ${kindFrames.overlay} clips over footage, ${kindFrames.browser} full page`);
   const pngIn = alphaOut || format === 'gif';
-  const workDir = store.p('.studio', 'cache', 'segments', sha1(JSON.stringify({ v: 5, fastOn, from, to, N, alphaOut, format, q: o.quality, scale, p: JSON.stringify(p), design: fs.existsSync(store.p('design.json')) ? fs.readFileSync(store.p('design.json'), 'utf8') : '' })));
+  const workDir = store.p('.studio', 'cache', 'segments', sha1(JSON.stringify({ v: 6, fastOn, from, to, N, alphaOut, format, q: o.quality, scale, p: JSON.stringify(p), design: fs.existsSync(store.p('design.json')) ? fs.readFileSync(store.p('design.json'), 'utf8') : '' })));
   fs.mkdirSync(workDir, { recursive: true });
   const timeOf = (j: number) => from + Math.floor(j / N) / fps + (N > 1 ? ((j % N) / N) * (shutter / fps) : 0);
 
@@ -372,17 +377,18 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
 
   const encoders = new Set<ReturnType<typeof spawn>>();
   signal.kill = () => { for (const e of encoders) e.kill('SIGKILL'); };
-  const startEncoder = (file: string, sg: Seg, onFrames?: (n: number) => void, hole?: { file: string; t: number; fit: 'cover' | 'fill' }) => {
+  /** `at`: first output frame this encoder gets (a part of a page segment can start after the segment's first frame) */
+  const startEncoder = (file: string, sg: Seg, onFrames?: (n: number) => void, hole?: { file: string; t: number; fit: 'cover' | 'fill' }, at = sg.a) => {
     const part = file.replace(/\.mkv$/, '.part.mkv');
     let args: string[];
     if (hole) {
       // footage under a clip's graphics (the clip hid its full-frame video): decoded here from the frame the page
       // reported, one frame per output frame — the same pick a vframe session makes — with the page's PNGs on top
-      const t0 = Math.round(hole.t * fps) / fps, ss = Math.max(0, t0 - 0.25 / fps);
+      const ss = Math.max(0, hole.t - PRE_ROLL_S);
       const src = probeFootage(hole.file);
       const m = `in_color_matrix=${src?.matrix || 'bt709'}:out_color_matrix=bt709:out_range=tv`;
       const place = hole.fit === 'cover' ? `scale=${p.width}:${p.height}:force_original_aspect_ratio=increase:flags=bicubic:${m},crop=${p.width}:${p.height}` : `scale=${p.width}:${p.height}:flags=bicubic:${m}`;
-      const fc = `[1:v]fps=${fps},${place},format=yuv444p,tpad=stop_mode=clone:stop_duration=86400[f];[0:v]format=rgba,scale=out_color_matrix=bt709:out_range=tv,format=yuva444p[gfx];[f][gfx]overlay=format=yuv444:shortest=1[comp];[comp]${fastTail}[vout]`;
+      const fc = `[1:v]${pickFrames(ss, hole.t, fps)},${place},format=yuv444p,tpad=stop_mode=clone:stop_duration=86400[f];[0:v]format=rgba,scale=out_color_matrix=bt709:out_range=tv,format=yuva444p[gfx];[f][gfx]overlay=format=yuv444:shortest=1[comp];[comp]${fastTail}[vout]`;
       const codec = format === 'mp4' && h264 === 'x264' ? segCodec.map((x, k) => (segCodec[k - 1] === '-threads' ? threads : x)) : segCodec;
       args = ['-y', '-v', 'error', '-filter_threads', Number(threads) > 1 ? '2' : '1', '-f', 'image2pipe', '-framerate', String(fps), '-c:v', 'png', '-i', 'pipe:0',
         '-threads', '2', '-ss', ss.toFixed(6), '-i', hole.file, '-filter_complex', fc, '-map', '[vout]', ...codec, '-r', String(fps), '-an', part];
@@ -390,9 +396,9 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
       args = ['-y', '-v', 'error', '-threads', '1', '-filter_threads', '1', '-f', 'image2pipe', '-framerate', String(fps * N), '-c:v', pngIn ? 'png' : 'mjpeg', '-i', 'pipe:0', '-vf', segVf, ...segCodec, '-r', String(fps), '-an', part];
     } else {
       const piped = sg.kind === 'overlay';
-      const g = footageGraph(p, plan, { from, a: sg.a, b: sg.b, firstInput: piped ? 1 : 0, pix: piped ? 'yuv444p' : 'yuv420p' });
+      const g = footageGraph(p, plan, { from, a: at, b: sg.b, firstInput: piped ? 1 : 0, pix: piped ? 'yuv444p' : 'yuv420p' });
       // overlay: the page's transparent PNGs (straight alpha, sRGB) go over the footage in 4:4:4, subsampled once at the end
-      const fc = g.filter + (piped ? ';[0:v]format=rgba,scale=out_color_matrix=bt709:out_range=tv,format=yuva444p[gfx];[base][gfx]overlay=format=yuv444:eof_action=pass[comp]' : ';[base]null[comp]') + `;[comp]${fastTail}[vout]`;
+      const fc = g.filter + (piped ? ';[0:v]format=rgba,scale=out_color_matrix=bt709:out_range=tv,format=yuva444p[gfx];[base][gfx]overlay=format=yuv444:shortest=1[comp]' : ';[base]null[comp]') + `;[comp]${fastTail}[vout]`;
       // these encoders also decode and place the footage (and on overlay segments the page only draws sparse graphics,
       // ~35 ms a frame): one x264 thread would hold the page back, so they get the worker's share of cores
       const codec = format === 'mp4' && h264 === 'x264' ? segCodec.map((x, k) => (segCodec[k - 1] === '-threads' ? threads : x)) : segCodec;
@@ -401,16 +407,25 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
         ...g.inputs.flatMap((x) => (x === '-ss' ? ['-threads', '2', '-ss'] : [x])),
         '-filter_complex', fc, '-map', '[vout]', ...codec, '-r', String(fps), '-an', part];
     }
+    if (PROFILE && sg.kind !== 'browser') console.log(`  [profile] encoder ${sg.kind}${hole ? ' (hole)' : ''} ${at}–${sg.b}: ffmpeg ${args.map((x) => (/[\s;,()\[\]]/.test(x) ? `"${x}"` : x)).join(' ')}`);
     const proc = spawn(bin('ffmpeg'), args, { stdio: [sg.kind === 'direct' && !hole ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     encoders.add(proc);
-    let err = '';
+    let err = '', exited = false;
     proc.stderr!.on('data', (d) => (err += d));
     if (onFrames) proc.stdout!.on('data', (d) => { const m = /frame=(\d+)\s*\n(?![\s\S]*frame=)/.exec(String(d)); if (m) onFrames(Number(m[1])); });
     else proc.stdout!.resume();
     proc.stdin?.on('error', () => {}); // a dead encoder surfaces through its exit code
-    const closed = new Promise<number | null>((r) => { proc.on('close', (code) => { encoders.delete(proc); r(code); }); proc.on('error', () => r(-1)); });
+    const closed = new Promise<number | null>((r) => { proc.on('close', (code) => { exited = true; encoders.delete(proc); r(code); }); proc.on('error', () => { exited = true; r(-1); }); });
+    const dead = () => new Error(signal.aborted ? 'cancelled' : 'encoder exited: ' + err.slice(-1000));
     return {
-      write: (buf: Buffer) => new Promise<void>((r) => { if (proc.stdin!.write(buf)) r(); else proc.stdin!.once('drain', () => r()); }),
+      // never waits forever: an encoder that exits while its pipe is full rejects the pending write
+      write: (buf: Buffer) => new Promise<void>((resolve, reject) => {
+        if (exited) return reject(dead());
+        if (proc.stdin!.write(buf)) return resolve();
+        const onDrain = () => resolve();
+        proc.stdin!.once('drain', onDrain);
+        closed.then(() => { proc.stdin!.off('drain', onDrain); reject(dead()); });
+      }),
       finish: async () => {
         proc.stdin?.end();
         const code = await closed;
@@ -450,10 +465,25 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
     // a hole run continues while the footage advances one frame per frame. The parts are joined into the segment.
     // A part is also closed every PART_S seconds: when the page dies (crashed or killed browser, hung frame) the retry
     // keeps the finished parts and resumes after them instead of rendering the whole segment again.
+    // finished parts are named by their output frames (seg-<i>-c<from>-<to>.mkv): an export resumed after an editor
+    // restart finds them again and continues after the last one
+    if (!keep) {
+      const found = partsOf(i, a);
+      if (found.parts.length) { keep = { parts: found.parts, next: found.end * N, tries: 0 }; done += (found.end - a) * N; report(); }
+    }
     const parts: string[] = keep ? [...keep.parts] : [];
     const startJ = keep?.next ?? a * N;
     let committed = startJ;
-    type Part = { enc: ReturnType<typeof startEncoder>; hole: HoleInfo | null; n: number };
+    let nextJ = startJ;
+    type Part = { enc: ReturnType<typeof startEncoder>; hole: HoleInfo | null; n: number; x: number; file: string };
+    /** a finished part gets its final name (output frames x…y) and joins the segment's list */
+    const closePart = async (pt: Part) => {
+      await pt.enc.finish();
+      const name = partName(i, pt.x, pt.x + pt.n / N);
+      fs.renameSync(pt.file, name);
+      parts.push(name);
+      if (PROFILE) console.log(`  [profile] part ${path.basename(name)} ${pt.hole ? `hole t=${pt.hole.t.toFixed(3)}` : 'page'} n=${pt.n} probed=${probeFrames(name)}`);
+    };
     let cur = null as Part | null;
     let flips = 0;
     const holeFile = (src: string) => {
@@ -466,14 +496,26 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
       return fs.existsSync(f) ? f : null;
     };
     let page: { close: () => Promise<void> } | null = null;
-    // watchdog: a frame that takes minutes means a hung page (a stuck seek never rejects) — close it and retry
+    // watchdog: a frame that takes minutes means a hung page (a stuck seek never rejects), and a page that never comes
+    // up a wedged browser — either way the attempt is abandoned and retried (and a late frame of it is refused)
     let watchdog: NodeJS.Timeout | null = null;
-    const arm = () => { if (watchdog) clearTimeout(watchdog); watchdog = setTimeout(() => { hung = true; page?.close().catch(() => {}); }, FRAME_TIMEOUT_MS); };
+    let abandon!: (e: Error) => void;
+    const abandoned = new Promise<never>((_, reject) => { abandon = reject; });
+    let gone = false;
+    const arm = () => {
+      if (watchdog) clearTimeout(watchdog);
+      watchdog = setTimeout(() => { hung = true; gone = true; page?.close().catch(() => {}); abandon(new Error('hung')); }, page ? FRAME_TIMEOUT_MS : STARTUP_TIMEOUT_MS);
+    };
     let hung = false;
+    arm();
     try {
-      await withRenderer(manifestId, { width: p.width, height: p.height }, async (seek, grab) => {
-        for (let j = startJ; j < b * N; j++) {
+      await Promise.race([abandoned, withRenderer(manifestId, { width: p.width, height: p.height }, async (seek, grab) => {
+        // withPage runs this again on a fresh page when the browser dies: carry on from the next unwritten frame (the open
+        // part keeps its frames), never from the start
+        for (let j = nextJ; j < b * N; j++, nextJ = j) {
           check();
+          if (failed) throw new Error('cancelled');
+          if (gone) throw new Error('hung');
           arm();
           const t0 = PROFILE ? performance.now() : 0;
           // footage holes: plain mp4/prores/webm frames only, and not on a segment that keeps flipping between kinds
@@ -485,10 +527,9 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
           const same = cur && (hole ? !!cur.hole && cur.hole.src === hole.src && cur.hole.fit === hole.fit && Math.abs(hole.t - (cur.hole.t + cur.n / fps)) < 0.25 / fps : !cur.hole);
           const rotate = !!cur && same && cur.n >= Math.round(PART_S * fps * N) && j % N === 0;
           if (!same || rotate) {
-            if (cur) { await cur.enc.finish(); committed = j; if (!rotate) flips++; }
-            const f = `${segBase(i)}.p${String(parts.length).padStart(3, '0')}.mkv`;
-            parts.push(f);
-            cur = { enc: startEncoder(f, sg, undefined, hole && hf ? { file: hf, t: hole.t, fit: hole.fit } : undefined), hole, n: 0 };
+            if (cur) { await closePart(cur); committed = j; if (!rotate) flips++; }
+            const f = `${segBase(i)}.open.mkv`;
+            cur = { enc: startEncoder(f, sg, undefined, hole && hf ? { file: hf, t: hole.t, fit: hole.fit } : undefined, j / N), hole, n: 0, x: j / N, file: f };
           }
           const img = await grab(hole || pngIn || overlay ? 'png' : 'jpeg');
           const t2 = PROFILE ? performance.now() : 0;
@@ -498,19 +539,28 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
           rendered++; done++;
           if (done % 5 === 0) report();
         }
-      }, (pg) => { page = pg; arm(); (signal.pages ??= new Set()).add(pg); if (signal.aborted) pg.close().catch(() => {}); });
+      }, (pg) => { page = pg; arm(); (signal.pages ??= new Set()).add(pg); if (signal.aborted) pg.close().catch(() => {}); })]);
       if (watchdog) clearTimeout(watchdog);
       const last = cur as Part | null;
-      if (last) await last.enc.finish();
       cur = null;
+      if (last) await closePart(last);
       if (parts.length === 1) fs.renameSync(parts[0], file);
       else await joinParts(parts, file);
     } catch (e) {
       if (watchdog) clearTimeout(watchdog);
       const open = cur as Part | null;
-      open?.enc.kill();
-      // finished parts stay (the retry resumes after them); only the open part's frames are lost
-      const kept = parts.slice(0, open ? parts.length - 1 : parts.length);
+      cur = null;
+      // finished parts stay (the retry resumes after them), and so do the whole frames of the open part when its
+      // encoder closes cleanly with exactly that many frames (a dead page leaves the encoder alive)
+      if (open && open.n > 0 && open.n % N === 0 && !signal.aborted && !failed) {
+        try {
+          await open.enc.finish();
+          if (PROFILE) console.log(`  [profile] crash: open part from ${open.x} ${open.hole ? `hole t=${open.hole.t.toFixed(3)}` : 'page'} n=${open.n} probed=${probeFrames(open.file)}`);
+          if (probeFrames(open.file) === open.n / N) { const name = partName(i, open.x, open.x + open.n / N); fs.renameSync(open.file, name); parts.push(name); committed = open.x * N + open.n; }
+          else fs.rmSync(open.file, { force: true });
+        } catch { open.enc.kill(); }
+      } else open?.enc.kill();
+      const kept = parts.slice();
       done -= rendered - (committed - startJ);
       report();
       const progressed = committed > startJ;
@@ -530,6 +580,16 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
       await new Promise((r) => setTimeout(r, 1000 * (next + 1)));
       return renderSegment(i, next, { parts: kept, next: committed, tries });
     } finally { manifests.delete(manifestId); if (page) signal.pages?.delete(page); }
+  };
+  const partName = (i: number, x: number, y: number) => `${segBase(i)}-c${String(x).padStart(7, '0')}-${String(y).padStart(7, '0')}.mkv`;
+  /** finished parts of segment i on disk: the contiguous run from its first frame `a` */
+  const partsOf = (i: number, a: number) => {
+    const pre = path.basename(segBase(i)) + '-c';
+    const all = fs.readdirSync(workDir).filter((f) => f.startsWith(pre) && /-c\d+-\d+\.mkv$/.test(f))
+      .map((f) => { const m = /-c(\d+)-(\d+)\.mkv$/.exec(f)!; return { file: path.join(workDir, f), x: +m[1], y: +m[2] }; }).sort((u, v) => u.x - v.x);
+    const out: string[] = []; let at = a;
+    for (const c of all) if (c.x === at && c.y > c.x) { out.push(c.file); at = c.y; }
+    return { parts: out, end: at };
   };
   /** parts of one segment → the segment file (stream copy) */
   const joinParts = (parts: string[], file: string, removeParts = true) => new Promise<void>((resolve, reject) => {
@@ -558,13 +618,15 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
       const i = next++;
       if (i >= segs.length) return;
       active++;
-      try { await renderSegment(i); } catch (e) { failed ??= e as Error; signal.kill?.(); throw e; } finally { active--; }
+      // a failure stops the other workers at their next frame (their own catch closes their encoders)
+      try { await renderSegment(i); } catch (e) { failed ??= e as Error; throw e; } finally { active--; }
     }
   };
   if (!given) {
     report();
     const results = await Promise.allSettled(Array.from({ length: Math.min(workers, segs.length) }, (_, w) => worker(w)));
-    if (failed) throw signal.aborted ? new Error('cancelled') : failed;
+      if (signal.aborted) throw new Error('cancelled');
+    if (failed) throw failed;
     const rej = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
     if (rej) throw rej.reason;
   }
@@ -659,4 +721,12 @@ function gainExpr(it: Item, offset: number): string {
   if (fin && gainy(fin.type) && fin.duration > 0) { const d = Math.min(fin.duration, it.duration); parts.push(`(1-pow(1-${x(`(t+${offset.toFixed(4)})/${d.toFixed(4)}`)},3))`); }
   if (fout && gainy(fout.type) && fout.duration > 0) { const d = Math.min(fout.duration, it.duration); parts.push(`pow(${x(`(${it.duration.toFixed(4)}-(t+${offset.toFixed(4)}))/${d.toFixed(4)}`)},3)`); }
   return parts.join('*').replace(/,/g, '\\,');
+}
+
+/** video frames in a finished part (packet count; parts are short) */
+function probeFrames(file: string): number {
+  try {
+    const out = execFileSync(bin('ffprobe'), ['-v', 'error', '-select_streams', 'v:0', '-count_packets', '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', file], { timeout: 60_000 }).toString().trim();
+    return Number(out) || 0;
+  } catch { return -1; }
 }

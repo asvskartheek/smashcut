@@ -55,7 +55,10 @@ function startServer() {
   });
   server.stdout.on('data', (d) => { serverLog += d; for (const l of String(d).split('\n')) if (/\[profile\]|export:/.test(l)) { log(l.trim()); if (/frames in \d+ segments/.test(l)) segPlan = l.trim(); } });
   server.stderr.on('data', (d) => (serverLog += d));
+  const me = server;
+  server.on('exit', (code, sig) => { serverLog += `\n[editor exited: ${code ?? sig}]\n`; if (me === server && !stopping) log(`editor exited unexpectedly: ${code ?? sig}`); });
 }
+let stopping = false;
 async function waitServer() { for (let i = 0; i < 240; i++) { try { if ((await (await fetch(BASE + '/api/state')).json()).project) return; } catch {} await sleep(500); } throw new Error('server did not start'); }
 function browserPids() {
   try { return execFileSync('pgrep', ['-f', `headless|chrom`]).toString().trim().split('\n').map(Number).filter((p) => p && isDescendant(p, server.pid)); } catch { return []; }
@@ -108,19 +111,23 @@ function du(dir) { try { return Number(execFileSync('du', ['-sb', dir]).toString
 let result = { ok: false };
 const t0 = Date.now();
 try {
-  startServer();
-  await waitServer();
-  const p = await api('GET', '/api/project');
   // footage: a moving test pattern with a burnt-in timecode, long-GOP 1080p at a documentary-like bitrate, with audio
   const chapterLen = D / CH;
   log(`making ${CH}× ${chapterLen.toFixed(0)} s of 1080p footage at ${BITRATE}…`);
-  const media = path.join(projDir, 'media');
-  fs.mkdirSync(media, { recursive: true });
+  // made before the editor starts (a long synchronous step), then moved into the project
+  const made = path.join(tmp, 'footage');
+  fs.mkdirSync(made, { recursive: true });
   for (let c = 0; c < CH; c++) {
     // brightness = 20 + (frame number × 7 mod 210): every output frame can be checked against the exact source frame
     execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `nullsrc=s=192x108:r=30:d=${chapterLen + 2},geq=lum='20+mod(N*7\\,210)':cb=128:cr=128,scale=1920:1080,noise=alls=10:allf=t`, '-f', 'lavfi', '-i', `sine=f=${300 + c * 110}:d=${chapterLen + 2}`,
-      '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', BITRATE, '-g', '250', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', path.join(media, `chapter${c}.mp4`)]);
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', BITRATE, '-g', '250', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', path.join(made, `chapter${c}.mp4`)]);
   }
+  startServer();
+  await waitServer();
+  const p = await api('GET', '/api/project');
+  const media = path.join(projDir, 'media');
+  fs.mkdirSync(media, { recursive: true });
+  for (let c = 0; c < CH; c++) fs.renameSync(path.join(made, `chapter${c}.mp4`), path.join(media, `chapter${c}.mp4`));
   const clip = async (id, dur, js, css) => {
     await api('POST', '/api/clips', { id, name: id, duration: dur });
     fs.writeFileSync(path.join(projDir, 'clips', id, 'clip.js'), js);
@@ -194,9 +201,9 @@ try {
     if (RESTART_AT && !restarted && Date.now() - xStart > RESTART_AT * 1000) {
       restarted = true;
       log('chaos: killing the editor mid-export and starting it again');
-      server.kill('SIGKILL'); for (const pid of browserPids()) try { process.kill(pid, 'SIGKILL'); } catch {}
+      stopping = true; server.kill('SIGKILL'); for (const pid of browserPids()) try { process.kill(pid, 'SIGKILL'); } catch {}
       await sleep(1000);
-      startServer(); await waitServer();
+      stopping = false; startServer(); await waitServer();
       await api('POST', '/api/export/resume', {}).catch(() => null);
       const st2 = await api('GET', '/api/state');
       job = st2.jobs.find((j) => j.status === 'running') || job;
@@ -276,7 +283,8 @@ try {
   console.error(serverLog.slice(-4000));
 } finally {
   console.log(JSON.stringify(result, null, 2));
-  const outArg = arg('--json'); if (outArg) fs.writeFileSync(outArg, JSON.stringify(result, null, 2));
+  const outArg = arg('--json'); if (outArg) { fs.writeFileSync(outArg, JSON.stringify(result, null, 2)); fs.writeFileSync(outArg.replace(/\.json$/, '') + '.server.log', serverLog); }
+  stopping = true;
   server?.kill('SIGKILL');
   await sleep(500);
   if (!process.argv.includes('--keep')) fs.rmSync(tmp, { recursive: true, force: true });

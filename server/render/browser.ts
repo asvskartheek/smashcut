@@ -119,6 +119,7 @@ export function getBrowser(): Promise<Browser> {
       const info = await ensureBrowser();
       return chromium.launch({
         executablePath: info.executablePath,
+        timeout: 60_000,
         args: ['--autoplay-policy=no-user-gesture-required', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--font-render-hinting=none',
           // a render browser needs none of the browser services: less memory, no background network or CPU
           '--mute-audio', '--no-first-run', '--disable-extensions', '--disable-background-networking', '--disable-component-update', '--disable-default-apps',
@@ -185,10 +186,17 @@ export async function withPage<T>(viewport: { width: number; height: number }, f
       if ((!broken && !transient) || attempt >= retries) throw e;
       const b = await browserP?.catch(() => null);
       // relaunch only a broken or dead browser — relaunching a live one would kill every other render running on it
-      if (b && (broken || !b.isConnected())) retire(b);
+      // a call that never answered (took over …) means a wedged browser: retire it like a broken one
+      if (b && (broken || /took over/.test(msg) || !b.isConnected())) retire(b);
       await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
     }
   }
+}
+
+/** a browser-lifecycle step that must not wait forever (a browser killed mid-call can leave its promise unsettled) */
+function bounded<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout;
+  return Promise.race([p, new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error(`Target page, context or browser has been closed (${what} took over ${ms / 1000} s)`)), ms); })]).finally(() => clearTimeout(timer));
 }
 
 async function withPageOnce<T>(viewport: { width: number; height: number }, fn: (page: Page, errors: string[]) => Promise<T>): Promise<T> {
@@ -196,19 +204,21 @@ async function withPageOnce<T>(viewport: { width: number; height: number }, fn: 
   let ctx: Awaited<ReturnType<Browser['newContext']>> | undefined;
   let used: Browser | undefined;
   try {
-    let b = await getBrowser();
-    if (useOf(b).retired || !b.isConnected()) { if (liveBrowser === b) { browserP = null; liveBrowser = null; } b = await getBrowser(); }
+    let b = await bounded(getBrowser(), 90_000, 'browser launch');
+    if (useOf(b).retired || !b.isConnected()) { if (liveBrowser === b) { browserP = null; liveBrowser = null; } b = await bounded(getBrowser(), 90_000, 'browser launch'); }
     const u = useOf(b);
     u.pages++; u.active++;
     used = b;
-    ctx = await b.newContext({ viewport, deviceScaleFactor: 1 });
-    const page = await ctx.newPage();
+    const ctxP = b.newContext({ viewport, deviceScaleFactor: 1 });
+    ctx = await bounded(ctxP, 30_000, 'new context').catch((e) => { ctxP.then((c) => c.close().catch(() => {})).catch(() => {}); throw e; });
+    const page = await bounded(ctx.newPage(), 30_000, 'new page');
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(e.message));
     page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
     return await fn(page, errors);
   } finally {
-    await ctx?.close().catch(() => {});
+    // the page slot is released even if closing a context of a killed browser never settles
+    await bounded(ctx?.close() ?? Promise.resolve(), 10_000, 'context close').catch(() => {});
     if (used) {
       const u = useOf(used);
       u.active--;

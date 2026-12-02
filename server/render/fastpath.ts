@@ -17,13 +17,25 @@ import { bin } from '../bin.ts';
  *   browser  anything else (effects, images, footage in clips, transforms, blend modes, motion blur, alpha output…)
  *            → the full renderer page, as before
  *
- * Frames pick the same source frame on every path: footage times are snapped to the frame grid and decoded from a
- * quarter frame early with an fps filter, exactly as the /api/render/vframe sessions do (vframes.ts). Colour goes
+ * Frames pick the same source frame on every path: the newest frame at or before the time, as a <video> and the
+ * /api/render/vframe sessions (vframes.ts) do — see pickFrames. Colour goes
  * through the same matrix: the source's own (tagged, or BT.709 for HD / BT.601 for SD when untagged) to BT.709.
  * STUDIO_EXPORT_FASTPATH=0 turns it off (every frame through the page).
  */
 
 export type FrameKind = 'direct' | 'overlay' | 'browser';
+
+/** decoding starts this much before the first needed time, so the frame on screen then is surely decoded (vframes.ts) */
+export const PRE_ROLL_S = 0.5;
+/**
+ * ffmpeg filters turning footage decoded from `ss` into one frame per output frame from source time `t0` on, each the
+ * frame a <video> (and a vframe session) shows: the newest one with pts ≤ t (+1e-4 s, the same tie tolerance).
+ * Timestamps are shifted so t0 is 0; fps with round=up puts a frame at pts p into slot ceil(p·fps), so slot k holds the
+ * newest frame with p ≤ k / fps; start_time=0 pads with the first frame when the source starts later.
+ */
+export function pickFrames(ss: number, t0: number, fps: number): string {
+  return `setpts=PTS+(${(ss - t0 - 1e-4).toFixed(6)})/TB,fps=fps=${fps}:start_time=0:round=up`;
+}
 
 export interface FootageSrc { file: string; matrix: string; w: number; h: number; duration: number; fps: number }
 export interface FootageUse { item: Item; src: FootageSrc; fit: 'contain' | 'cover' }
@@ -164,16 +176,14 @@ export function footageGraph(p: Project, plan: Planner, o: { from: number; a: nu
     const frames = r.j1 - r.j0 + 1;
     const t = o.from + r.j0 / fps;
     const local = item.in + (t - item.start);
-    // same start as a vframe session for this time: on the frame grid, a quarter frame early
-    const t0 = Math.round(local * fps) / fps;
-    const ss = Math.max(0, t0 - 0.25 / fps);
-    inputs.push('-ss', ss.toFixed(6), '-t', (frames / fps + 1).toFixed(3), '-i', r.use.src.file);
+    const ss = Math.max(0, local - PRE_ROLL_S);
+    inputs.push('-ss', ss.toFixed(6), '-t', (frames / fps + 1 + PRE_ROLL_S).toFixed(3), '-i', r.use.src.file);
     const idx = o.firstInput + k;
     const place = r.use.fit === 'cover'
       ? `scale=${W}:${H}:force_original_aspect_ratio=increase:flags=bicubic:in_color_matrix=${r.use.src.matrix}:out_color_matrix=bt709:out_range=tv,crop=${W}:${H}`
       : `scale=${W}:${H}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic:in_color_matrix=${r.use.src.matrix}:out_color_matrix=bt709:out_range=tv`;
     // past the end of the file a <video> holds its last frame: clone it for the rest of the run
-    chains.push(`[${idx}:v]fps=${fps},${place},format=${o.pix},tpad=stop_mode=clone:stop_duration=${(frames / fps + 1).toFixed(3)},trim=end_frame=${frames},setpts=PTS-STARTPTS+${((r.j0 - o.a) / fps).toFixed(6)}/TB[f${k}]`);
+    chains.push(`[${idx}:v]${pickFrames(ss, local, fps)},${place},format=${o.pix},tpad=stop_mode=clone:stop_duration=${(frames / fps + 1).toFixed(3)},trim=end_frame=${frames},setpts=PTS-STARTPTS+${((r.j0 - o.a) / fps).toFixed(6)}/TB[f${k}]`);
     chains.push(`[b${k}][f${k}]overlay=x=(main_w-overlay_w)/2:y=(main_h-overlay_h)/2:eof_action=pass:format=${o.pix === 'yuv444p' ? 'yuv444' : 'yuv420'}[b${k + 1}]`);
   });
   chains.push(`[b${order.length}]null[base]`);
