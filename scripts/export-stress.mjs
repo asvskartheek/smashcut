@@ -227,14 +227,14 @@ try {
     if (nearer || Math.abs(got - want) > 8) { wrong++; if (wrongAt.length < 10) wrongAt.push(`${k}: got ${got.toFixed(1)} want ${want}`); }
   }
   // quality: SSIM of the footage area clear of every overlay (top-right quarter of the frame) against the source
-  // footage, every 10th frame — the loss of the whole decode → composite → capture → encode chain
+  // footage, every 7th frame (coprime with the footage's 30-frame brightness cycle, whose wrap is a hard cut) — the loss of the whole decode → composite → capture → encode chain
   let ssim = null;
   {
     const ins = [], cat = [];
     for (let c = 0; c < CH; c++) { ins.push('-t', String(chapterLen), '-i', path.join(media, `chapter${c}.mp4`)); cat.push(`[${c + 1}:v]`); }
     // frames are paired by index (the ssim filter pairs by timestamp, and the export's millisecond timestamps paired
     // neighbouring grain frames)
-    const crop = `setpts=N/${p.fps}/TB,crop=960:540:960:0,select='not(mod(n,10))'`;
+    const crop = `crop=960:540:960:0,select='not(mod(n,7))',setpts=N/${p.fps}/TB`;
     const r = spawnSync('ffmpeg', ['-v', 'info', '-nostats', '-i', out, ...ins, '-lavfi', `${cat.join('')}concat=n=${CH}:v=1:a=0,${crop}[ref];[0:v]${crop}[dist];[dist][ref]ssim`, '-f', 'null', '-'], { encoding: 'utf8', maxBuffer: 1 << 26 });
     const m = /SSIM .*All:([0-9.]+)/.exec(r.stderr || '');
     if (m) ssim = +m[1];

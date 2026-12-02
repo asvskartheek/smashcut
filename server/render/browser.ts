@@ -220,6 +220,27 @@ async function withPageOnce<T>(viewport: { width: number; height: number }, fn: 
 
 export async function closeBrowser() { if (browserP) (await browserP.catch(() => null))?.close().catch(() => {}); }
 
+/** memory left under this process's cgroup limit (v2 memory.max, or v1 memory.limit_in_bytes), MB; null if unlimited */
+function cgroupHeadroomMB(): number | null {
+  try {
+    const lines = fs.readFileSync('/proc/self/cgroup', 'utf8').split('\n');
+    const v1 = lines.find((l) => /^\d+:memory:/.test(l))?.split(':')[2];
+    const v2 = lines.find((l) => l.startsWith('0::'))?.slice(3);
+    const read = (f: string) => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return null; } };
+    let limit: string | null = null, usage: string | null = null, inactive = 0;
+    if (v1 != null) {
+      limit = read(`/sys/fs/cgroup/memory${v1}/memory.limit_in_bytes`); usage = read(`/sys/fs/cgroup/memory${v1}/memory.usage_in_bytes`);
+      inactive = Number(/total_inactive_file (\d+)/.exec(read(`/sys/fs/cgroup/memory${v1}/memory.stat`) || '')?.[1] || 0);
+    }
+    if ((!limit || !usage) && v2 != null) {
+      limit = read(`/sys/fs/cgroup${v2}/memory.max`); usage = read(`/sys/fs/cgroup${v2}/memory.current`);
+      inactive = Number(/inactive_file (\d+)/.exec(read(`/sys/fs/cgroup${v2}/memory.stat`) || '')?.[1] || 0);
+    }
+    if (!limit || !usage || limit === 'max' || Number(limit) > 2 ** 60) return null;
+    return (Number(limit) - Number(usage) + inactive) / 2 ** 20;
+  } catch { return null; }
+}
+
 /**
  * Memory the OS can hand out right now, in MB (Linux: MemAvailable; macOS: free + inactive + speculative + purgeable
  * pages — os.freemem() there leaves out the reclaimable cache and reads near zero on a healthy Mac). Cached for 1 s.
@@ -232,6 +253,9 @@ export function availableMemoryMB(): number {
     if (process.platform === 'linux') {
       const m = /MemAvailable:\s+(\d+) kB/.exec(fs.readFileSync('/proc/meminfo', 'utf8'));
       if (m) mb = Number(m[1]) / 1024;
+      // in a container (Docker, a cloud worker) the cgroup's limit is what counts, not the host's free memory
+      const cg = cgroupHeadroomMB();
+      if (cg != null) mb = Math.min(mb, cg);
     } else if (process.platform === 'darwin') {
       const out = execFileSync('vm_stat', { timeout: 1000 }).toString();
       const page = Number(/page size of (\d+) bytes/.exec(out)?.[1] || 16384);

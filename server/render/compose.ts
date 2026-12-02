@@ -359,9 +359,10 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
       const g = footageGraph(p, plan, { from, a: sg.a, b: sg.b, firstInput: piped ? 1 : 0, pix: piped ? 'yuv444p' : 'yuv420p' });
       // overlay: the page's transparent PNGs (straight alpha, sRGB) go over the footage in 4:4:4, subsampled once at the end
       const fc = g.filter + (piped ? ';[0:v]format=rgba,scale=out_color_matrix=bt709:out_range=tv,format=yuva444p[gfx];[base][gfx]overlay=format=yuv444:eof_action=pass[comp]' : ';[base]null[comp]') + `;[comp]${fastTail}[vout]`;
-      // footage-only segments have no page to share the CPU with: their x264 gets the worker's share of cores
-      const codec = sg.kind === 'direct' && format === 'mp4' && h264 === 'x264' ? segCodec.map((x, k) => (segCodec[k - 1] === '-threads' ? threads : x)) : segCodec;
-      args = ['-y', '-v', 'error', ...(piped ? [] : ['-nostdin']), ...(onFrames ? ['-progress', 'pipe:1', '-nostats'] : []), '-filter_threads', '1',
+      // these encoders also decode and place the footage (and on overlay segments the page only draws sparse graphics,
+      // ~35 ms a frame): one x264 thread would hold the page back, so they get the worker's share of cores
+      const codec = format === 'mp4' && h264 === 'x264' ? segCodec.map((x, k) => (segCodec[k - 1] === '-threads' ? threads : x)) : segCodec;
+      args = ['-y', '-v', 'error', ...(piped ? [] : ['-nostdin']), ...(onFrames ? ['-progress', 'pipe:1', '-nostats'] : []), '-filter_threads', Number(threads) > 1 ? '2' : '1',
         ...(piped ? ['-f', 'image2pipe', '-framerate', String(fps), '-c:v', 'png', '-i', 'pipe:0'] : []),
         ...g.inputs.flatMap((x) => (x === '-ss' ? ['-threads', '2', '-ss'] : [x])),
         '-filter_complex', fc, '-map', '[vout]', ...codec, '-r', String(fps), '-an', part];
