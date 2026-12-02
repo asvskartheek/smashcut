@@ -209,7 +209,10 @@ try {
     const got = patch(raw, k), c = Math.min(CH - 1, Math.floor(k / chFrames)), local = k - c * chFrames;
     const want = ref[c][Math.min(local, ref[c].length - 1)];
     if (got < 12) black++;
-    if (Math.abs(got - want) > 3.5) { wrong++; if (wrongAt.length < 10) wrongAt.push(`${k}: got ${got.toFixed(1)} want ${want.toFixed(1)}`); }
+    const rc = ref[c], li = Math.min(local, rc.length - 1), d = Math.abs(got - want);
+    // a wrong frame = a neighbouring source frame matches better (lossy encoding alone moves dark frames by a few levels)
+    const neighbour = Math.min(...[li - 1, li + 1].filter((j) => j >= 0 && j < rc.length).map((j) => Math.abs(got - rc[j])));
+    if (d > 3.5 && neighbour < d) { wrong++; if (wrongAt.length < 10) wrongAt.push(`${k}: got ${got.toFixed(1)} want ${want.toFixed(1)}`); }
   }
   const expectFrames = Math.round(D * p.fps);
   const checks = {
