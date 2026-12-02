@@ -1,13 +1,14 @@
-import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { GalleryItem, PackageManifest } from '../shared/types.ts';
-import { runOk } from './util.ts';
+import { spawn } from 'node:child_process';
+import { resolveCmd } from './bin.ts';
 import { GALLERY_DIR, LIBRARY_DIR, HOME_DIR, BASE_URL } from './config.ts';
 import { cur } from './project.ts';
 import { copyDir, readJson, writeJson, hashDir, slug } from './util.ts';
 import { renderClipFrames } from './render/clips.ts';
-import { sheet } from './render/compose.ts';
+import { renderLoad } from './render/browser.ts';
+import { stillPng } from './render/still.ts';
 
 const roots = { builtin: GALLERY_DIR, library: LIBRARY_DIR } as const;
 type Origin = keyof typeof roots;
@@ -61,8 +62,8 @@ export function galleryThumb(origin: Origin, id: string): Promise<string> {
     const d = m.duration || 5;
     const input = { width: 1920, height: 1080, fps: 30, duration: d, timing: false };
     const url = `${BASE_URL}${clipPage(origin, id)}#${encodeURIComponent(JSON.stringify(input))}`;
-    const r = await renderClipFrames(url, { width: 1920, height: 1080 }, [d * 0.55]);
-    const png = await sheet([{ png: r.frames[0], caption: '' }], { cols: 1, width: 480, checker: false, bg: '#16161b' });
+    const r = await renderClipFrames(url, { width: 1920, height: 1080 }, [d * 0.55], { scale: 0.5 });
+    const png = await stillPng(r.frames[0], 480);
     fs.mkdirSync(path.dirname(out), { recursive: true });
     fs.writeFileSync(out, png);
     return out;
@@ -72,18 +73,26 @@ export function galleryThumb(origin: Origin, id: string): Promise<string> {
 }
 
 /**
- * Looping preview video of a technique (for the live gallery grid): ~5 s at 24 fps, 640 px wide, H.264.
+ * Looping preview video of a technique (for the live gallery grid): ≤5 s at 20 fps, 640 px wide, H.264.
  * Rendered once per clip version and cached in ~/.smashcut/previews; generated one at a time.
  */
-const previewQueue: (() => Promise<void>)[] = [];
+type PreviewJob = { out: string; run: () => Promise<void>; drop: () => void };
+const previewQueue: PreviewJob[] = [];
 const previewJobs = new Map<string, Promise<string>>();
+/** when a preview was last asked for: tiles on screen ask every few seconds; a tile scrolled away (or a closed tab) stops asking */
+const wantedAt = new Map<string, number>();
+const WANT_MS = 7_000;
 let previewBusy = false;
+let pumpTimer: NodeJS.Timeout | null = null;
 function pumpPreviews() {
-  if (previewBusy) return;
-  const next = previewQueue.shift();
-  if (!next) return;
+  if (previewBusy || pumpTimer || !previewQueue.length) return;
+  // previews are background work: they wait while exports, agent checks or the player's frames are rendering
+  if (renderLoad() > 0) { pumpTimer = setTimeout(() => { pumpTimer = null; pumpPreviews(); }, 1500); return; }
+  const next = previewQueue.shift()!;
+  // nobody is looking at it any more: don't spend a minute of CPU on it (it is rendered when asked again)
+  if (Date.now() - (wantedAt.get(next.out) || 0) > WANT_MS) { next.drop(); pumpPreviews(); return; }
   previewBusy = true;
-  next().finally(() => { previewBusy = false; pumpPreviews(); });
+  next.run().finally(() => { previewBusy = false; pumpPreviews(); });
 }
 export function previewPath(origin: Origin, id: string) {
   const dir = packageDir(origin, 'clip', id);
@@ -93,37 +102,53 @@ export function galleryPreview(origin: Origin, id: string, front = false): Promi
   const out = previewPath(origin, id);
   const m = readJson<Partial<PackageManifest>>(path.join(packageDir(origin, 'clip', id), 'manifest.json'), {});
   const d = m.duration || 5;
-  const len = Math.min(d, 6);
+  const len = Math.min(d, 5);
   // the most lively stretch: start a little in so entrances are visible, end before long holds
   return renderLoop(out, clipPage(origin, id), { duration: d, from: Math.max(0, Math.min(d - len, d * 0.05)), length: len }, front);
 }
 /**
- * Render a clip page into a small looping H.264 video (640 px wide, 24 fps, no sound) — once per output file,
+ * Render a clip page into a small looping H.264 video (640 px wide, 20 fps, no sound) — once per output file,
  * one render at a time. Shared by the technique previews and the inspiration mini-scenes.
  */
 export function renderLoop(out: string, page: string, o: { duration: number; from?: number; length?: number }, front = false): Promise<string> {
   if (fs.existsSync(out)) return Promise.resolve(out);
-  if (previewJobs.has(out)) return previewJobs.get(out)!;
+  wantedAt.set(out, Date.now());
+  if (previewJobs.has(out)) {
+    // asked again while queued: move it to the front
+    const i = previewQueue.findIndex((j) => j.out === out);
+    if (front && i > 0) previewQueue.unshift(...previewQueue.splice(i, 1));
+    return previewJobs.get(out)!;
+  }
   const p = new Promise<string>((resolve, reject) => {
-    const job = async () => {
+    const run = async () => {
       try {
-        const d = o.duration, fps = 24;
+        // 20 fps is smooth enough for a 300 px tile and costs a sixth less than 24
+        const d = o.duration, fps = 20;
         const len = Math.min(o.length ?? d, d);
         const input = { width: 1920, height: 1080, fps: 30, duration: d, timing: false };
         const url = `${BASE_URL}${page}#${encodeURIComponent(JSON.stringify(input))}`;
         const t0 = o.from ?? 0;
         const times = Array.from({ length: Math.round(len * fps) }, (_, k) => t0 + k / fps);
-        const r = await renderClipFrames(url, { width: 1920, height: 1080 }, times);
-        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'avs-prev-'));
-        const ext = r.frames[0]?.[0] === 0xff ? 'jpg' : 'png';
-        r.frames.forEach((f, k) => fs.writeFileSync(path.join(tmp, `f${String(k).padStart(4, '0')}.${ext}`), f));
+        // captured straight at 640×360 as JPEG: a ninth of the pixels to encode, move and write
+        const r = await renderClipFrames(url, { width: 1920, height: 1080 }, times, { scale: 1 / 3, jpeg: 85 });
         fs.mkdirSync(path.dirname(out), { recursive: true });
-        await runOk('ffmpeg', ['-y', '-v', 'error', '-framerate', String(fps), '-i', path.join(tmp, `f%04d.${ext}`), '-vf', 'scale=640:-2:flags=lanczos,format=yuv420p', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-movflags', '+faststart', '-an', out + '.tmp.mp4']);
+        // frames go to ffmpeg through a pipe (no temp files); two threads: a background preview must not take every core
+        await new Promise<void>((res, rej) => {
+          const ff = spawn(resolveCmd('ffmpeg'), ['-y', '-v', 'error', '-f', 'image2pipe', '-framerate', String(fps), '-i', '-', '-vf', 'scale=640:-2:flags=bicubic,format=yuv420p', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-threads', '2', '-movflags', '+faststart', '-an', out + '.tmp.mp4'], { stdio: ['pipe', 'ignore', 'pipe'] });
+          let err = '';
+          ff.stderr.on('data', (c) => { err += c; });
+          ff.on('error', rej);
+          ff.on('close', (code) => (code === 0 ? res() : rej(new Error(`ffmpeg ${code}: ${err.slice(-400)}`))));
+          ff.stdin.on('error', () => {});
+          for (const f of r.frames) ff.stdin.write(f);
+          ff.stdin.end();
+        });
         fs.renameSync(out + '.tmp.mp4', out);
-        fs.rmSync(tmp, { recursive: true, force: true });
         resolve(out);
-      } catch (e) { reject(e); } finally { previewJobs.delete(out); }
+      } catch (e) { fs.rmSync(out + '.tmp.mp4', { force: true }); reject(e); } finally { previewJobs.delete(out); }
     };
+    const drop = () => { previewJobs.delete(out); reject(new Error('preview no longer wanted')); };
+    const job = { out, run, drop };
     if (front) previewQueue.unshift(job); else previewQueue.push(job);
     pumpPreviews();
   });
@@ -131,11 +156,6 @@ export function renderLoop(out: string, page: string, o: { duration: number; fro
   p.catch(() => {});
   return p;
 }
-/** warm all previews in the background (once per clip version) */
-export function warmPreviews() {
-  for (const g of listGallery()) if (g.kind === 'clip' && !fs.existsSync(previewPath(g.origin as Origin, g.id))) galleryPreview(g.origin as Origin, g.id).catch((e) => console.error('preview', g.id, (e as Error).message));
-}
-
 function uniqueId(base: string, exists: (id: string) => boolean) {
   let id = slug(base);
   let n = 2;

@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { cur } from '../project.ts';
-import { sha1, hashDir, runOk } from '../util.ts';
+import sharp from 'sharp';
+import { sha1, hashDir } from '../util.ts';
 import { compositeFrame, visualLayers } from './compose.ts';
 
 const inflight = new Map<string, Promise<string>>();
@@ -20,10 +21,10 @@ export function boardFrame(t: number, w: number): Promise<string> {
   const job = (async () => {
     fs.mkdirSync(path.dirname(out), { recursive: true });
     const { png } = await compositeFrame(t);
-    const tmp = out + '.png';
-    fs.writeFileSync(tmp, png);
-    await runOk('ffmpeg', ['-y', '-v', 'error', '-i', tmp, '-vf', `scale=${w}:-2:flags=lanczos`, '-q:v', '3', out]);
-    fs.rmSync(tmp, { force: true });
+    // in-process resize (was a temp PNG + an ffmpeg process per storyboard thumbnail)
+    const jpg = await sharp(png).flatten({ background: '#000' }).resize({ width: w, withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer();
+    fs.writeFileSync(out + '.tmp', jpg);
+    fs.renameSync(out + '.tmp', out);
     return out;
   })().finally(() => inflight.delete(out));
   inflight.set(out, job);

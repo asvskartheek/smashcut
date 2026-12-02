@@ -393,14 +393,19 @@ export interface Inspiration {
   thumb?: string; category: string; tags?: string[]; techniques?: string[]; breakdown: string; durationHint?: string;
   /** motion graphics (default) or editing (viral / effective cutting) */
   group?: 'motion' | 'edit';
-  /** ONE line: the single thing we borrow from this piece — shown next to the preview (English; UI translates it) */
-  take: string;
+  /** older ids of this entry (references saved in projects keep working) */
+  aka?: string[];
+  /**
+   * ONE line: the single thing we borrow from this piece — shown next to the preview (English; UI translates it).
+   * Only the featured entries (with a mini-scene) have it; the rest of the library is a link, the official cover and our breakdown.
+   */
+  take?: string;
   /**
    * our own mini-scene re-creating that technique (gallery/inspiration/<id>/): `loop` = seconds of the seamless loop
    * (omit when what we take is static — layout, palette, type — and a still says it all); `poster` = the time of the
    * frame that shows the technique best (the still everywhere a video does not play)
    */
-  demo: { loop?: number; poster: number };
+  demo?: { loop?: number; poster: number };
 }
 
 /** a question an agent asks the user — optionally with draft options (text and/or an image to compare) */

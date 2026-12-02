@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Comment, Project } from '../../../shared/types';
 import { Player } from './Player';
-import { useStore, usePlayhead, setState, getState, actions, togglePlay, seek, fmtTime, projectEnd, time } from '../store';
+import { useStore, usePlayheadSel, setState, getState, actions, togglePlay, seek, skip, setRate, RATES, fmtTime, projectEnd, time } from '../store';
 import { Icon } from './Icon';
 import { t, tn } from '../i18n';
 import { measureItem, type Box } from './LayoutPanel';
@@ -100,7 +100,8 @@ function ReviewBar() {
 function CommentLayer({ project, active }: { project: Project; active: boolean }) {
   const comments = useStore((s) => s.comments);
   const selected = useStore((s) => s.selectedCommentId);
-  const ph = usePlayhead();
+  // the comments pinned near the playhead (re-renders when that set changes, not every frame)
+  const ph = usePlayheadSel((t) => { const near = comments.filter((c) => c.status !== 'done' && (Math.abs(c.time - t) < 0.5 / project.fps + 1e-3 || (c.id === selected && Math.abs(c.time - t) < 0.6))); return near.length ? t : -1e9; });
   const [drag, setDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const [draft, setDraft] = useState<{ x: number; y: number; w?: number; h?: number } | null>(null);
   const [text, setText] = useState('');
@@ -193,7 +194,8 @@ function Pin({ c, n, selected }: { c: Comment; n: number; selected: boolean }) {
 }
 
 function Transport({ project }: { project: Project }) {
-  const ph = usePlayhead();
+  // the timecode shows frames: re-render once per frame of the project, not per display refresh
+  const ph = usePlayheadSel((t) => Math.round(t * project.fps) / project.fps);
   const playing = useStore((s) => s.playing);
   const commentMode = useStore((s) => s.commentMode);
   const end = projectEnd(project);
@@ -204,12 +206,8 @@ function Transport({ project }: { project: Project }) {
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable) return;
       const st = getState();
       if (st.libraryOpen || st.dialog || st.lightbox) return; // modals own the keyboard (Esc closes only them)
-      if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
-      else if (e.key === 'ArrowLeft') { e.preventDefault(); step(e.shiftKey ? -10 : -1); }
-      else if (e.key === 'ArrowRight') { e.preventDefault(); step(e.shiftKey ? 10 : 1); }
-      else if (e.key === 'Home') seek(0);
-      else if (e.key === 'End') seek(end);
-      else if (e.key.toLowerCase() === 'c' && !e.metaKey && !e.ctrlKey) setState((s) => ({ commentMode: !s.commentMode }));
+      // play / seek keys are global (transportKeys.ts); these act on the edit view
+      if (e.key.toLowerCase() === 'c' && !e.metaKey && !e.ctrlKey) setState((s) => ({ commentMode: !s.commentMode }));
       else if (e.key === 'Escape') setState((s) => (s.commentMode ? { commentMode: false } : s.selectedCommentId ? { selectedCommentId: null } : s.selectedItemId ? { selectedItemId: null } : { sceneSelection: [] }));
       else if ((e.key === 'Delete' || e.key === 'Backspace') && getState().selectedItemId) actions.removeItem(getState().selectedItemId!);
       else if (e.key.toLowerCase() === 's' && !e.metaKey && !e.ctrlKey && getState().selectedItemId) actions.split(getState().selectedItemId!, time.get());
@@ -221,9 +219,12 @@ function Transport({ project }: { project: Project }) {
     <div className="transport">
       <div className="tc mono">{fmtTime(ph, project.fps)}</div>
       <div className="row gap2 center">
-        <button className="icon-btn" title={t('Previous frame (←)')} onClick={() => step(-1)}><Icon name="stepBack" size={14} /></button>
+        <button className="icon-btn skip-btn" title={t('Back 10 s (←) · 20 s (⇧←)')} onClick={(e) => skip(e.shiftKey ? -20 : -10)}><Icon name="skipBack" size={13} /><span>10</span></button>
+        <button className="icon-btn" title={t('Previous frame (,)')} onClick={() => step(-1)}><Icon name="stepBack" size={14} /></button>
         <button className="play" title={playing ? t('Pause (Space)') : t('Play (Space)')} aria-label={playing ? t('Pause') : t('Play')} onClick={togglePlay}><Icon name={playing ? 'pause' : 'play'} size={15} /></button>
-        <button className="icon-btn" title={t('Next frame (→)')} onClick={() => step(1)}><Icon name="stepFwd" size={14} /></button>
+        <button className="icon-btn" title={t('Next frame (.)')} onClick={() => step(1)}><Icon name="stepFwd" size={14} /></button>
+        <button className="icon-btn skip-btn" title={t('Forward 10 s (→) · 20 s (⇧→)')} onClick={(e) => skip(e.shiftKey ? 20 : 10)}><span>10</span><Icon name="stepFwd" size={13} /></button>
+        <SpeedButton />
       </div>
       <div className="row gap4 end">
         <span className="tc mono muted">{fmtTime(end, project.fps)}</span>
@@ -233,22 +234,33 @@ function Transport({ project }: { project: Project }) {
   );
 }
 
+/** fast forward: click cycles 1× → 1.5× → 2× → 4× → 8× → 1×; right-click / ⇧-click back to 1× */
+export function SpeedButton() {
+  const rate = useStore((s) => s.rate);
+  const next = RATES.find((r) => r > rate) ?? 1;
+  return (
+    <button className={'speed-btn mono' + (rate !== 1 ? ' on' : '')} title={t('Playback speed — click for {next}× (right-click: normal)', { next })}
+      onClick={(e) => setRate(e.shiftKey ? 1 : next)} onContextMenu={(e) => { e.preventDefault(); setRate(1); }}>{rate}×</button>
+  );
+}
+
 /** On-frame transform: drag to move, corners to scale, top handle to rotate (any visual item). */
 function TransformGizmo({ project, scale: k }: { project: Project; scale: number }) {
   const item = useStore((s) => s.project?.items.find((i) => i.id === s.selectedItemId) || null);
   const fv = useStore((s) => s.fileVersion);
   const playing = useStore((s) => s.playing);
-  const ph = usePlayhead();
   const [box, setBox] = useState<Box | null>(null);
   const visual = item && (item.kind === 'clip' || (item.kind === 'media' && !/\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(item.ref)));
-  const active = !!item && visual && ph >= item.start && ph < item.start + item.duration;
+  const active = usePlayheadSel((ph) => !!item && !!visual && ph >= item.start && ph < item.start + item.duration);
+  // re-measure when the paused playhead moves (tenths of a second); nothing to do while playing
+  const ph10 = usePlayheadSel((ph) => (playing ? -1 : Math.round(ph * 10)));
   useEffect(() => {
     if (!active || playing || !item) { setBox(null); return; }
     let tries = 0;
     const measure = () => { const b = measureItem(item, project); if (b) setBox(b); else if (tries++ < 8) setTimeout(measure, 120); else setBox(null); };
     const id = setTimeout(measure, 60);
     return () => clearTimeout(id);
-  }, [active, playing, item?.id, item?.ref, JSON.stringify(item?.params), fv, Math.round(ph * 10)]);
+  }, [active, playing, item?.id, item?.ref, JSON.stringify(item?.params), fv, ph10]);
   if (!item || !box || !active || playing) return null;
   const tr = item.transform || {};
   const s = tr.scale ?? 1, r = tr.rotate ?? 0;

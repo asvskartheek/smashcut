@@ -20,6 +20,7 @@ import { runDoctor, formatDoctor } from './doctor.ts';
 import { exposeBundledBins, ensureFfmpeg } from './bin.ts';
 import { resumeExport } from './render/compose.ts';
 import { createDemoProject } from './demo.ts';
+import { tameRepo } from './git.ts';
 import { onScriptFileChanged } from './script.ts';
 import { onDesignFileChanged } from './design.ts';
 import { SAMPLES_DIR, sampleIndexJson } from './samples.ts';
@@ -129,6 +130,8 @@ bus.on('event', (ev: any) => { if (ev.type === 'project') recomputeTiming(); });
 const musicTimers = new Map<string, NodeJS.Timeout>();
 onProjectOpen((store) => {
   syncSkills(store.dir, store.project.name);
+  // no background git maintenance in the project repo (see tameRepo): existing projects get it on open
+  tameRepo(store.dir).catch(() => {});
   loadTasks();
   store.listeners.music = (id) => {
     clearTimeout(musicTimers.get(store.id + id));
@@ -159,8 +162,8 @@ if (target && !ProjectStore.exists(target)) {
 if (!target) target = await createDemoProject(path.join(PROJECTS_DIR, 'demo'));
 openProject(target);
 
-// render looping gallery previews in the background (cached; once per technique version)
-setTimeout(() => { import('./gallery.ts').then((g) => g.warmPreviews()).catch(() => {}); import('./inspiration.ts').then((i) => i.warmInspiration()).catch(() => {}); }, 15000);
+// gallery previews are rendered on demand, only for tiles on screen (they used to be warmed all at once on every start:
+// ~90 clips × 144 full-HD frames each kept the CPU busy for many minutes on a laptop)
 console.log(`\n  Smashcut  →  ${BASE_URL}\n  project: ${cur().dir}\n`);
 if (!fs.existsSync(path.join(WEB_DIST, 'index.html'))) console.log('  (web UI not built — run `npm run dev` and open http://localhost:5173, or `npm start`)\n');
 // first-run checks: compact summary; fetch the render browser in the background if there is none

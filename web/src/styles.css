@@ -457,7 +457,10 @@ input[type='range']:hover::-webkit-slider-thumb { transform: scale(1.15); }
 .tl-handle.right::after { right: 3px; }
 .tl-item:hover .tl-handle::after { opacity: 1; }
 .tl-playhead { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--accent); z-index: 6; pointer-events: none; }
-.tl-playhead::before { content: ''; position: absolute; top: 0; left: -4.5px; width: 10px; height: 10px; background: var(--accent); border-radius: 2px 2px 50% 50%; }
+.tl-playhead::before { content: ''; position: absolute; top: 0; left: -5.5px; width: 12px; height: 12px; background: var(--accent); border-radius: 2px 2px 50% 50%; pointer-events: none; }
+/* grab the head of the playhead to drag it (wide invisible hit area over the ruler) */
+.tl-playhead-grip { position: absolute; top: 0; left: -9px; width: 19px; height: 22px; pointer-events: auto; cursor: ew-resize; }
+body.scrubbing, body.scrubbing * { cursor: ew-resize !important; user-select: none !important; }
 
 .tl-scene { position: absolute; top: 3px; height: 15px; border-radius: 4px; background: rgba(255, 255, 255, 0.05); box-shadow: inset 0 0 0 1px var(--line2); color: var(--fg3); font-size: 10px; display: flex; align-items: center; padding: 0 6px; overflow: hidden; cursor: pointer; transition: background var(--t), color var(--t); }
 .tl-scene span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -874,6 +877,19 @@ button.chip:hover { filter: brightness(1.25); }
 .story-empty-ex .example { border-radius: 999px; padding: 8px 14px; background: var(--card); }
 
 /* ---------- selection bar ---------- */
+/* queued chat messages (sent when the agent finishes) */
+.msg-user.queued { opacity: .75; border: 1px dashed var(--line2); background: transparent; }
+.queued-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; font-size: 10.5px; font-weight: 600; letter-spacing: .02em; color: var(--fg3); text-transform: uppercase; }
+.queued-head .link { text-transform: none; letter-spacing: 0; font-size: 11.5px; }
+.queued-x { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; color: var(--fg3); }
+.queued-x:hover { background: rgba(255, 255, 255, .08); color: var(--fg); }
+/* scene actions: a quiet row in the prompt box (selected scenes) */
+.scene-acts { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; padding: 0 0 6px; }
+.scene-acts button { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border-radius: 999px; font-size: 11.5px; font-weight: 500; color: var(--fg2); white-space: nowrap; transition: background var(--t), color var(--t); }
+.scene-acts button:hover { background: rgba(255, 255, 255, .07); color: var(--fg); }
+.scene-acts button.on { background: var(--accent); color: var(--accent-ink); }
+.scene-acts .scene-acts-label { max-width: 180px; color: var(--fg); font-weight: 600; background: rgba(255, 255, 255, .06); }
+.scene-acts .scene-acts-x { width: 24px; padding: 0; justify-content: center; color: var(--fg3); }
 .sel-bar { position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 30; display: flex; align-items: center; gap: 4px; padding: 6px; border-radius: 16px; background: #f4f4f5; color: #0a0a0b; box-shadow: 0 18px 50px rgba(0, 0, 0, .55); max-width: calc(100% - 32px); overflow-x: auto; scrollbar-width: none; animation: selIn 220ms var(--ease); }
 @keyframes selIn { from { opacity: 0; transform: translate(-50%, 10px); } to { opacity: 1; transform: translate(-50%, 0); } }
 .sel-bar button { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 12px; border-radius: 11px; font-size: 13px; font-weight: 500; white-space: nowrap; color: #0a0a0b; transition: background var(--t); }
@@ -893,7 +909,7 @@ button.chip:hover { filter: brightness(1.25); }
 .strip-play { width: 34px; height: 34px; border-radius: 50%; background: var(--fg); color: var(--bg); display: grid; place-items: center; flex: none; transition: transform 100ms; }
 .strip-play:active { transform: scale(.94); }
 .strip-clock { font-size: 12px; color: var(--fg2); white-space: nowrap; min-width: 130px; }
-.strip-lane { position: relative; flex: 1; min-width: 0; height: 30px; }
+.strip-lane { position: relative; flex: 1; min-width: 0; height: 30px; cursor: ew-resize; touch-action: none; }
 .strip-scene { position: absolute; top: 0; bottom: 0; padding: 0 8px; border-radius: 8px; font-size: 11px; font-weight: 500; text-align: left; display: flex; align-items: center; min-width: 0; overflow: hidden; border: 2px solid transparent; background-clip: padding-box; transition: filter var(--t), border-color var(--t); }
 .strip-scene + .strip-scene { margin-left: 2px; }
 .strip-scene:hover { filter: brightness(1.2); }
@@ -907,6 +923,13 @@ button.chip:hover { filter: brightness(1.25); }
 @keyframes shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
 .strip-empty { position: absolute; inset: 0; border-radius: 8px; background: #141416; color: var(--fg3); font-size: 12px; display: flex; align-items: center; padding: 0 12px; cursor: pointer; }
 .strip-head { position: absolute; top: -5px; bottom: -5px; width: 2px; margin-left: -1px; background: var(--accent); border-radius: 2px; pointer-events: none; box-shadow: 0 0 0 1px rgba(0, 0, 0, .5); }
+.strip-head::before { content: ''; position: absolute; top: -3px; left: -4px; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+.strip-scene { cursor: inherit; }
+/* transport: ±10 s and speed */
+.skip-btn { width: auto; padding: 0 6px; gap: 2px; display: inline-flex; align-items: center; font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.speed-btn { height: 24px; min-width: 38px; padding: 0 7px; border-radius: 999px; font-size: 11px; font-weight: 700; color: var(--fg2); box-shadow: inset 0 0 0 1px var(--line2); flex: none; }
+.speed-btn:hover { color: var(--fg); }
+.speed-btn.on { background: var(--accent); color: var(--accent-ink); box-shadow: none; }
 
 /* ---------- composer suggestions (@ # /) ---------- */
 .composer { position: relative; }
@@ -1010,6 +1033,8 @@ button.chip:hover { filter: brightness(1.25); }
 .inspo-take { font-size: 13.5px; font-weight: 600; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .inspo-take span { display: inline-block; margin-right: 7px; padding: 1px 7px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 10.5px; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; vertical-align: 1px; }
 .inspo-by { font-size: 12px; color: var(--fg3); }
+.inspo-take.inspo-tech { font-weight: 500; color: var(--fg2); text-transform: lowercase; }
+.inspo-noimg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; text-align: center; font-size: 15px; font-weight: 700; line-height: 1.25; color: var(--fg2); background: radial-gradient(120% 120% at 0% 0%, #23232b, #111114); }
 .inspo-tech { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
 .inspo-tech span { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--raise); color: var(--fg2); }
 

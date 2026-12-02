@@ -233,6 +233,8 @@ function Tile({ g, i, big }: { g: GalleryItem; i: number; big: boolean }) {
     return () => { stop = true; clearTimeout(timer); };
   }, [visible, src, g.origin, g.id]);
   useEffect(() => { const v = video.current; if (!v) return; if (visible) v.play().catch(() => {}); else v.pause(); }, [visible, src]);
+  // off screen for a while: drop the video element (a paused <video> still holds its decoder and buffers)
+  useEffect(() => { if (visible || !src) return; const tm = setTimeout(() => { setSrc(null); setPlaying(false); }, 20000); return () => clearTimeout(tm); }, [visible, src]);
   return (
     <div ref={ref} className={'tile' + (big ? ' big' : '') + (playing ? ' playing' : '') + (isRef ? ' isref' : '')} style={{ animationDelay: `${Math.min(i, 16) * 25}ms` }}
       role="button" tabIndex={0} onClick={() => addTechniqueRef(g)} onKeyDown={(e) => e.key === 'Enter' && addTechniqueRef(g)}>
@@ -265,8 +267,8 @@ function InspirationWall({ items: all, cat, q, onCat }: { items: Inspiration[]; 
   const counts = useMemo(() => ({ motion: all.filter((x) => (x.group || 'motion') === 'motion').length, edit: all.filter((x) => x.group === 'edit').length }), [all]);
   const items = useMemo(() => all.filter((x) => (x.group || 'motion') === group), [all, group]);
   const cats = useMemo(() => { const m = new Map<string, number>(); for (const x of items) m.set(x.category, (m.get(x.category) || 0) + 1); return [...m.entries()].sort((a, b) => b[1] - a[1]); }, [items]);
-  const list = items.filter((x) => (cat === 'all' || x.category === cat) && (!q || `${x.title} ${x.by} ${x.category} ${x.take} ${t(x.take)} ${(x.tags || []).join(' ')} ${(x.techniques || []).join(' ')}`.toLowerCase().includes(q.toLowerCase())));
-  if (!items.length) return <div className="lib-empty">{t('Nothing here yet — an example appears only when it has a preview of what we take from it.')}</div>;
+  const list = items.filter((x) => (cat === 'all' || x.category === cat) && (!q || `${x.title} ${x.by} ${x.category} ${x.take || ''} ${x.take ? t(x.take) : ''} ${(x.tags || []).join(' ')} ${(x.techniques || []).join(' ')}`.toLowerCase().includes(q.toLowerCase())));
+  if (!items.length) return <div className="lib-empty">{t('Nothing found')}</div>;
   return (
     <>
       {counts.edit > 0 && (
@@ -296,7 +298,9 @@ function InspoTile({ x, i }: { x: Inspiration; i: number }) {
         <span className={isRef ? 'tile-ref-on' : 'tile-cta'}>{isRef ? <><Icon name="check" size={12} /> {t('In references')}</> : <><Icon name="star" size={12} /> {t('Add to references')}</>}</span>
       </div>
       <div className="inspo-meta">
-        <div className="inspo-take"><span>{t('We take')}</span>{t(x.take)}</div>
+        {x.take
+          ? <div className="inspo-take"><span>{t('We take')}</span>{t(x.take)}</div>
+          : <div className="inspo-take inspo-tech">{(x.techniques || []).slice(0, 4).join(' · ') || x.title}</div>}
         <div className="inspo-by ellipsis">{x.title} · {x.by}{x.year ? ` · ${x.year}` : ''}</div>
       </div>
     </div>

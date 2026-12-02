@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Item, Project } from '../../../shared/types';
 import { layerFrame, audioGain, type LayerFrame } from '../../../shared/fx';
-import { useStore, time, clipInput, getState, setState, projectBase } from '../store';
+import { useStore, time, clipInput, getState, setState, projectBase, usePlayheadSel } from '../store';
 
 const VISUAL = new Set(['video', 'graphics']);
 const isImage = (f: string) => /\.(png|jpe?g|webp|gif|svg)$/i.test(f);
@@ -28,6 +28,9 @@ export function Player({ project, frames, renderMode }: { project: Project; fram
     }
     return out;
   }, [project]);
+  // only layers near the playhead are mounted (render mode mounts all: export frames wait for every clip)
+  const near = useNearItems(layers, !!renderMode);
+  const selectedId = useStore((s) => s.selectedItemId);
   const hiddenTracks = new Set(project.tracks.filter((t) => t.hidden).map((t) => t.id));
   const mutedTracks = new Set(project.tracks.filter((t) => t.muted).map((t) => t.id));
   const audioItems = renderMode ? [] : project.items.filter((i) => {
@@ -40,7 +43,7 @@ export function Player({ project, frames, renderMode }: { project: Project; fram
     <div className="player-frame" style={{ width: project.width, height: project.height, background: project.background }}>
       {layers.map((it) => (
         <FxLayer key={it.id} item={it} project={project} seed={seedOf(it.id)} hidden={hiddenTracks.has(it.track)}>
-          {it.kind === 'clip'
+          {!renderMode && !near.has(it.id) && it.id !== selectedId ? null : it.kind === 'clip'
             ? <ClipLayer item={it} version={renderMode ? 0 : fileVersion[it.ref] || 0} project={project} renderMode={renderMode} />
             : isImage(it.ref)
               ? <ImageLayer item={it} />
@@ -60,6 +63,25 @@ export function Player({ project, frames, renderMode }: { project: Project; fram
 }
 
 const isActive = (it: Item, t: number) => t >= it.start && t < it.start + it.duration;
+
+/** seconds around an item in which it stays loaded: ahead so it is ready when the playhead reaches it, behind for scrubbing back */
+const PRELOAD_AHEAD = 8, KEEP_BEHIND = 3;
+/**
+ * Ids of the layers worth keeping mounted at the current playhead. Every clip used to be a live iframe all the time
+ * (a 20-scene video = 20 pages, several with WebGL, all seeked on every frame) — the main cost of the editor on a laptop.
+ * Re-renders only when the set changes, not on every frame.
+ */
+function useNearItems(items: Item[], all: boolean): Set<string> {
+  const compute = (t: number) => items.filter((it) => t >= it.start - PRELOAD_AHEAD && t < it.start + it.duration + KEEP_BEHIND).map((it) => it.id).join(',');
+  const [key, setKey] = useState(() => (all ? '' : compute(time.get())));
+  useEffect(() => {
+    if (all) return;
+    const on = (t: number) => { const k = compute(t); setKey((prev) => (prev === k ? prev : k)); };
+    on(time.get());
+    return time.sub(on);
+  }, [items, all]);
+  return useMemo(() => new Set(key ? key.split(',') : []), [key]);
+}
 /** stable per-item seed (grain, glitch): must not depend on which layers happen to be mounted */
 const seedOf = (id: string) => { let h = 2166136261; for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619); return (h >>> 0) % 100000 + 1; };
 
@@ -245,7 +267,11 @@ function ClipFrame({ v, item, project, visible, onReady }: { v: number; item: It
     return time.sub(onT);
   }, [item.start, item.in, item.duration]);
 
-  useEffect(() => { if (visible && ref.current) clipFrames.set(item.id, ref.current); }, [visible, item.id]);
+  useEffect(() => {
+    const el = ref.current;
+    if (visible && el) clipFrames.set(item.id, el);
+    return () => { if (el && clipFrames.get(item.id) === el) clipFrames.delete(item.id); };
+  }, [visible, item.id]);
   return <iframe ref={ref} className="layer clip-layer" src={src} title={item.ref} style={{ visibility: visible ? 'inherit' : 'hidden' }} />;
 }
 
@@ -276,8 +302,12 @@ function VideoLayer({ item, muted, playing }: { item: Item; muted: boolean; play
       if (inside) v.volume = Math.max(0, Math.min(1, (item.volume ?? 1) * audioGain(item.fx, t - item.start, item.duration)));
       if (!inside) { if (!v.paused) v.pause(); return; }
       if (getState().playing) {
+        // fast forward: the element plays at the transport's speed (silent above 2×), so it doesn't fall behind and re-seek
+        const rate = getState().rate;
+        if (v.playbackRate !== rate) v.playbackRate = rate;
+        if (rate > 2) v.muted = true;
         if (v.paused) { v.currentTime = local; v.play().catch(() => {}); }
-        else if (Math.abs(v.currentTime - local) > 0.25) v.currentTime = local;
+        else if (Math.abs(v.currentTime - local) > 0.25 * Math.max(1, rate)) v.currentTime = local;
       } else {
         if (!v.paused) v.pause();
         if (Math.abs(v.currentTime - local) > 0.02) v.currentTime = local;
@@ -286,7 +316,10 @@ function VideoLayer({ item, muted, playing }: { item: Item; muted: boolean; play
     sync(time.get());
     return time.sub(sync);
   }, [item, playing, src, muted]);
-  return <video ref={ref} className="layer" src={src} preload="auto" playsInline style={mediaStyle(item)} />;
+  // buffer the whole file only when the item is on screen or about to be: a chapter cut into several timeline items
+  // used to buffer one full copy per item (4 copies of a long video on an 8 GB Mac); the others load just metadata
+  const soon = usePlayheadSel((t) => t >= item.start - 2 && t < item.start + item.duration);
+  return <video ref={ref} className="layer" src={src} preload={soon ? 'auto' : 'metadata'} playsInline style={mediaStyle(item)} />;
 }
 
 function AudioLayer({ item, src, playing, muted }: { item: Item; src: string; playing: boolean; muted: boolean }) {
@@ -298,8 +331,11 @@ function AudioLayer({ item, src, playing, muted }: { item: Item; src: string; pl
       const local = t - item.start + item.in;
       if (inside) a.volume = Math.max(0, Math.min(1, (item.volume ?? 1) * audioGain(item.fx, t - item.start, item.duration)));
       if (!inside || !getState().playing) { if (!a.paused) a.pause(); return; }
+      const rate = getState().rate;
+      if (a.playbackRate !== rate) a.playbackRate = rate;
+      a.muted = muted || rate > 2; // fast forward above 2× is silent
       if (a.paused) { a.currentTime = local; a.play().catch(() => {}); }
-      else if (Math.abs(a.currentTime - local) > 0.15) a.currentTime = local;
+      else if (Math.abs(a.currentTime - local) > 0.15 * Math.max(1, rate)) a.currentTime = local;
     };
     sync(time.get());
     return time.sub(sync);

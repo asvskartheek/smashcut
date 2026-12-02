@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Scene, StageId } from '../../../shared/types';
-import { useStore, usePlayhead, actions, seek, fmtTime, setState, api, notify, fmtShort } from '../store';
+import { useStore, usePlayheadSel, actions, seek, fmtTime, setState, api, notify, fmtShort } from '../store';
 import { Icon } from './Icon';
 import { t, tn, getLocale } from '../i18n';
 
@@ -120,8 +120,7 @@ function useAutoGrow(v: string, open = true) {
 }
 
 function SceneCard({ sc, n, fps }: { sc: Scene; n: number; fps: number }) {
-  const ph = usePlayhead();
-  const active = ph >= sc.start && ph < sc.start + sc.duration;
+  const active = usePlayheadSel((ph) => ph >= sc.start && ph < sc.start + sc.duration);
   const [open, setOpen] = useState(false);
   const live = useStore((s) => s.tasks.some((x) => x.status === 'running' && x.focus?.kind === 'script') && sc.status === 'doing');
   const make = () => actions.startTask(`Make scene ${n} "${sc.title}" (id ${sc.id}, ${sc.start.toFixed(2)}–${(sc.start + sc.duration).toFixed(2)} s) from the script: get_script → update_scene status doing → clips/music/timeline → check with render_frame → update_scene done with itemIds.`);

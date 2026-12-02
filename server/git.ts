@@ -7,18 +7,64 @@ const mutex = new Mutex();
 const ENV = { GIT_AUTHOR_NAME: 'Smashcut', GIT_AUTHOR_EMAIL: 'studio@localhost', GIT_COMMITTER_NAME: 'Smashcut', GIT_COMMITTER_EMAIL: 'studio@localhost' };
 
 export async function gitInit(dir: string) {
-  if (fs.existsSync(path.join(dir, '.git'))) return;
+  if (fs.existsSync(path.join(dir, '.git'))) { await tameRepo(dir); return; }
   await run('git', ['init', '-q'], { cwd: dir });
+  await tameRepo(dir);
   await commit(dir, 'Project created');
+}
+
+/**
+ * Project repos get many small commits (snapshots before/after every agent task, sub-agents' own commits). With git's
+ * defaults each one may start a detached `git maintenance` / `gc` / `repack` in the background — on a repo holding
+ * big videos those run for hours at ~350 MB each and pile up until an 8 GB Mac runs out of memory. Automatic
+ * maintenance is turned off in project repos (the repo is local history, not something to optimise in the background).
+ */
+const tamed = new Set<string>();
+export async function tameRepo(dir: string) {
+  if (tamed.has(dir) || !fs.existsSync(path.join(dir, '.git'))) return;
+  tamed.add(dir);
+  for (const [k, v] of [['gc.auto', '0'], ['gc.autoDetach', 'false'], ['maintenance.auto', 'false'], ['maintenance.strategy', 'none'], ['pack.threads', '1']]) {
+    await run('git', ['config', '--local', k, v], { cwd: dir });
+  }
+}
+
+/** files at least this big never go into a project's git history (videos, renders, audio stems: they belong in media/) */
+export const MAX_GIT_FILE = 20 * 1024 * 1024;
+const EXCL_START = '# >>> smashcut: large files, kept out of git (managed) >>>';
+const EXCL_END = '# <<< smashcut <<<';
+/**
+ * Keep large files out of the history: new ones are listed in .git/info/exclude (so `git add -A` by the studio or by an
+ * agent skips them), ones already tracked are untracked (they stay on disk; past commits keep them).
+ */
+async function excludeLarge(dir: string) {
+  const ls = async (args: string[]) => { const r = await run('git', ['ls-files', '-z', ...args], { cwd: dir }); return r.code === 0 ? r.stdout.split('\0').filter(Boolean) : []; };
+  const big = (rel: string) => { try { return fs.statSync(path.join(dir, rel)).size >= MAX_GIT_FILE; } catch { return false; } };
+  const untracked = (await ls(['--others', '--exclude-standard'])).filter(big);
+  const tracked = (await ls([])).filter(big);
+  if (!untracked.length && !tracked.length) return;
+  const file = path.join(dir, '.git', 'info', 'exclude');
+  let text = ''; try { text = fs.readFileSync(file, 'utf8'); } catch {}
+  const a = text.indexOf(EXCL_START), b = text.indexOf(EXCL_END);
+  const prev = a >= 0 && b > a ? text.slice(a + EXCL_START.length, b).split('\n').map((l) => l.trim()).filter(Boolean) : [];
+  const esc = (rel: string) => '/' + rel.replace(/([\\*?[\]!# ])/g, '\\$1');
+  const list = [...new Set([...prev, ...[...untracked, ...tracked].map(esc)])];
+  const block = `${EXCL_START}\n${list.join('\n')}\n${EXCL_END}\n`;
+  const rest = a >= 0 && b > a ? text.slice(0, a) + text.slice(b + EXCL_END.length).replace(/^\n/, '') : text;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, (rest && !rest.endsWith('\n') ? rest + '\n' : rest) + block);
+  if (tracked.length) await run('git', ['rm', '-q', '--cached', '--', ...tracked], { cwd: dir });
 }
 
 export function commit(dir: string, message: string, paths: string[] = ['-A']): Promise<string | null> {
   return mutex.run(async () => {
+    await tameRepo(dir);
+    await excludeLarge(dir);
     const addArgs = paths[0] === '-A' ? ['add', '-A'] : ['add', '-A', '--', ...paths.filter((p) => fs.existsSync(path.join(dir, p)))];
     await run('git', addArgs, { cwd: dir, env: ENV });
     const st = await run('git', ['diff', '--cached', '--quiet'], { cwd: dir });
     if (st.code === 0) return head(dir);
-    const r = await run('git', ['commit', '-q', '-m', message], { cwd: dir, env: ENV });
+    // no automatic gc after this commit, whatever the repo's or the user's global config says
+    const r = await run('git', ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'commit', '-q', '-m', message], { cwd: dir, env: ENV });
     if (r.code !== 0) return null;
     return head(dir);
   });

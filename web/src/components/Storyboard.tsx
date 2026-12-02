@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { Project, Scene, Task, Reference } from '../../../shared/types';
 import { useStore, setState, getState, actions, seek, fmtTime, pfile } from '../store';
+import { loadThumb } from '../imgQueue';
 import { t, tn } from '../i18n';
 import { Icon } from './Icon';
 import { HeroComposer } from './HeroComposer';
@@ -95,9 +96,7 @@ function SceneCard({ sc, n, project, selected, agent }: { sc: Scene; n: number; 
   const [shown, setShown] = useState<string | null>(null);
   useEffect(() => {
     if (!src) { setShown(null); return; }
-    const img = new Image();
-    img.onload = () => setShown(src);
-    img.src = src;
+    return loadThumb(src, () => setShown(src));
   }, [src]);
   const refCount = useStore((s) => s.references.filter((r) => r.sceneIds?.includes(sc.id)).length);
   const tone = statusTone(sc);
@@ -209,11 +208,16 @@ function StoryEmpty({ hasItems }: { hasItems: boolean }) {
   );
 }
 
-/** Floating actions for the selected scenes (storyboard / edit view). */
-export function SelectionBar() {
+/**
+ * Actions for the selected scenes, as a quiet row inside the prompt box (it used to float over the preview and popped
+ * up on every click on a scene). Make / Redo / Variations / Voice-over attach the scenes + the action to the message
+ * you are writing; Approve and Lock apply at once.
+ */
+export function SceneActions() {
   const sel = useStore((s) => s.sceneSelection);
   const scenes = useStore((s) => s.script.scenes);
   const subagents = useStore((s) => s.settings?.subagents !== false);
+  const ctx = useStore((s) => s.chatContext);
   const picked = scenes.map((s, i) => ({ s, n: i + 1 })).filter((x) => sel.includes(x.s.id));
   if (!picked.length) return null;
   const allLocked = picked.every((x) => x.s.locked);
@@ -228,23 +232,21 @@ export function SelectionBar() {
         ...s.chatContext.filter((c) => !c.key.startsWith('scene:') && !c.key.startsWith('action:')),
         ...picked.map((x) => sceneChip(x.s, x.n)),
       ],
-      sideTab: 'agent',
     }));
     setTimeout(() => (document.querySelector('.composer textarea') as HTMLTextAreaElement | null)?.focus(), 30);
   };
-  const ask = () => prep();
+  const on = (key: string) => (ctx.some((c) => c.key === 'action:' + key) ? ' on' : '');
+  const label = picked.length === 1 ? `${picked[0].n} · ${picked[0].s.title}` : tn(picked.length, '{n} scene', '{n} scenes');
   return (
-    <div className="sel-bar" role="region" aria-label={t('Actions for the selection')}>
-      <span className="sel-count">{tn(picked.length, '{n} scene', '{n} scenes')}</span>
-      <span className="sel-sep" />
-      <button className="sel-primary" onClick={ask}><Icon name="sparkle" size={13} /> {t('Ask the agent')}</button>
-      <button onClick={() => prep({ key: 'make', label: t('Make'), text: `ACTION — make the selected scene(s) from the script, following the user's notes in the message. Work only on them: get_script → update_scene status doing → clips/music/timeline → verify with render_frame → update_scene done with itemIds.${parallel}` })}>{t('Make')}</button>
-      <button onClick={() => prep({ key: 'redo', label: t('Redo'), text: `ACTION — redo the selected scene(s): change exactly what the user's message says (if it says nothing specific, make a fresh, stronger take keeping the script's intent, timing and the design system). Work only on them; verify with render_frame.${parallel}` })}>{t('Redo')}</button>
-      <button onClick={() => prep({ key: 'variations', label: t('Variations'), text: `ACTION — make visual variations of the selected scene(s) in the direction the user's message gives (default 3) as separate clips; don't replace the current one — put them on a spare track, hidden, so the user can compare. Then set the scene status to review and describe the variants in its notes.${parallel}` })}>{t('Variations')}</button>
-      <button onClick={() => prep({ key: 'voice', label: t('Voice-over'), text: 'ACTION — voice-over for the selected scene(s) following the studio-voiceover skill (voice, tone, pace per the user\'s message): write the speech text (numbers/dates as words, {display|spoken}, stress marks, pauses), generate_voiceover per scene, then voice_report and fix flagged sentences.' })}>{t('Voice-over')}</button>
+    <div className="scene-acts" role="region" aria-label={t('Actions for the selection')}>
+      <button className="scene-acts-label ellipsis" title={t('Attach to the message')} onClick={() => prep()}><Icon name="story" size={11} /> {label}</button>
+      <button className={on('make')} onClick={() => prep({ key: 'make', label: t('Make'), text: `ACTION — make the selected scene(s) from the script, following the user's notes in the message. Work only on them: get_script → update_scene status doing → clips/music/timeline → verify with render_frame → update_scene done with itemIds.${parallel}` })}>{t('Make')}</button>
+      <button className={on('redo')} onClick={() => prep({ key: 'redo', label: t('Redo'), text: `ACTION — redo the selected scene(s): change exactly what the user's message says (if it says nothing specific, make a fresh, stronger take keeping the script's intent, timing and the design system). Work only on them; verify with render_frame.${parallel}` })}>{t('Redo')}</button>
+      <button className={on('variations')} onClick={() => prep({ key: 'variations', label: t('Variations'), text: `ACTION — make visual variations of the selected scene(s) in the direction the user's message gives (default 3) as separate clips; don't replace the current one — put them on a spare track, hidden, so the user can compare. Then set the scene status to review and describe the variants in its notes.${parallel}` })}>{t('Variations')}</button>
+      <button className={on('voice')} onClick={() => prep({ key: 'voice', label: t('Voice-over'), text: 'ACTION — voice-over for the selected scene(s) following the studio-voiceover skill (voice, tone, pace per the user\'s message): write the speech text (numbers/dates as words, {display|spoken}, stress marks, pauses), generate_voiceover per scene, then voice_report and fix flagged sentences.' })}>{t('Voice-over')}</button>
       <button onClick={() => { actions.patchScenes(picked.map((x) => x.s.id), { status: allApproved ? 'done' : 'approved' }); }}>{allApproved ? t('Unapprove') : t('Approve')}</button>
-      <button onClick={() => actions.patchScenes(picked.map((x) => x.s.id), { locked: !allLocked })} title={t('Locked scenes are off-limits for agents')}><Icon name="lock" size={12} /> {allLocked ? t('Unlock') : t('Lock')}</button>
-      <button className="sel-x" aria-label={t('Clear selection')} onClick={() => setState({ sceneSelection: [] })}><Icon name="x" size={12} /></button>
+      <button className={allLocked ? 'on' : ''} onClick={() => actions.patchScenes(picked.map((x) => x.s.id), { locked: !allLocked })} title={t('Locked scenes are off-limits for agents')}><Icon name="lock" size={11} /> {allLocked ? t('Unlock') : t('Lock')}</button>
+      <button className="scene-acts-x" aria-label={t('Clear selection')} title={t('Clear selection')} onClick={() => setState((s) => ({ sceneSelection: [], chatContext: s.chatContext.filter((c) => !c.key.startsWith('scene:') && !c.key.startsWith('action:')) }))}><Icon name="x" size={10} /></button>
     </div>
   );
 }

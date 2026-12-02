@@ -37,16 +37,31 @@ try {
   }
   const st = await api('GET', '/api/state');
   ok('server up, project open', !!st.project, st.dir);
+  // project repos never start background git maintenance (it piled up and ran an 8 GB Mac out of memory)
+  {
+    let gcAuto = '';
+    for (let i = 0; i < 20 && gcAuto !== '0'; i++) { try { gcAuto = execFileSync('git', ['config', '--local', 'gc.auto'], { cwd: st.dir }).toString().trim(); } catch {} if (gcAuto !== '0') await new Promise((r) => setTimeout(r, 250)); }
+    let maint = ''; try { maint = execFileSync('git', ['config', '--local', 'maintenance.auto'], { cwd: st.dir }).toString().trim(); } catch {}
+    ok('project repo: automatic gc / maintenance off', gcAuto === '0' && maint === 'false', `gc.auto=${gcAuto} maintenance.auto=${maint}`);
+  }
 
-  // inspiration: an entry is listed only with a line saying what we take and its own mini-scene showing it
+  // inspiration: every entry of the file is listed; an entry with a take must have its own mini-scene showing it
   const insp = await api('GET', '/api/inspiration');
   const inspFile = JSON.parse(fs.readFileSync(path.join(ROOT, 'gallery', 'inspiration.json'), 'utf8'));
-  ok('inspiration: every entry has a take and a mini-scene', insp.length > 0 && insp.length === inspFile.length, `${insp.length} listed of ${inspFile.length} in the file`);
-  for (const x of insp) {
+  ok('inspiration: every entry is listed', insp.length > 100 && insp.length === inspFile.length, `${insp.length} listed of ${inspFile.length} in the file`);
+  const ids = new Set<string>();
+  for (const x of inspFile) { for (const k of [x.id, ...(x.aka || [])]) { ok(`inspiration id ${k} is unique`, !ids.has(k)); ids.add(k); } }
+  const featured = inspFile.filter((x: any) => x.take);
+  ok('inspiration: featured entries come first', insp.slice(0, featured.length).every((x: any) => x.take), `${featured.length} featured`);
+  for (const x of featured) {
     const r = await fetch(`${BASE}/api/inspiration/${x.id}/thumb`);
-    // 404 = the mini-scene threw or logged an error; a still of flat shapes on black can be a very small PNG, so only the status and a sane minimum count
+    // 404 = no mini-scene, or it threw / logged an error; a still of flat shapes on black can be a very small PNG, so only the status and a sane minimum count
     const bytes = r.status === 200 ? (await r.arrayBuffer()).byteLength : 0;
     ok(`inspiration ${x.id}: mini-scene renders without errors`, r.status === 200 && bytes > 400, `status ${r.status}, ${bytes} bytes`);
+  }
+  for (const x of inspFile.filter((y: any) => y.aka?.length)) {
+    const r = await api('GET', `/api/inspiration/${x.aka[0]}`);
+    ok(`inspiration: old id ${x.aka[0]} resolves to ${x.id}`, r.id === x.id);
   }
 
   // gallery
@@ -54,6 +69,22 @@ try {
   const clips = gallery.filter((g: any) => g.kind === 'clip' && g.origin === 'builtin');
   const music = gallery.filter((g: any) => g.kind === 'music' && g.origin === 'builtin');
   ok('gallery has clips & music', clips.length > 0 && music.length > 0, `${clips.length} clips, ${music.length} music`);
+
+  // looping technique preview (rendered on demand, captured small): 202 while rendering, then a 640 px H.264 loop
+  {
+    const g0 = clips[0];
+    let status = 0;
+    for (let i = 0; i < 120 && status !== 200; i++) { status = (await fetch(`${BASE}/api/gallery/preview/builtin/${g0.id}`, { method: 'HEAD' })).status; if (status !== 200) await new Promise((r) => setTimeout(r, 1000)); }
+    let width = 0;
+    if (status === 200) {
+      const f = path.join(tmp, 'preview.mp4');
+      fs.writeFileSync(f, Buffer.from(await (await fetch(`${BASE}/api/gallery/preview/builtin/${g0.id}`)).arrayBuffer()));
+      try { width = Number(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width', '-of', 'csv=p=0', f]).toString().trim()); } catch {}
+    }
+    ok(`gallery preview ${g0.id} renders on demand`, status === 200 && width === 640, `status ${status}, ${width} px`);
+    const lists = await api('GET', '/api/lists');
+    ok('file lists endpoint', Array.isArray(lists.clips) && Array.isArray(lists.media) && Array.isArray(lists.exports) && !('tasks' in lists));
+  }
 
   let t = 0;
   for (const g of clips) {

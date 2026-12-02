@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentEvent, PermissionRequest, Task } from '../../../shared/types';
-import { useStore, setState, actions, api, pfile } from '../store';
-import { sceneChip } from './Storyboard';
+import { useStore, setState, actions, api, pfile, notify } from '../store';
+import { sceneChip, SceneActions } from './Storyboard';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
 import { ChatRefs, addRefFiles } from './ChatRefs';
@@ -21,7 +21,13 @@ export function Chat() {
     if (live) { autoPicked.current = true; setState({ selectedTaskId: live.id }); }
   }, [tasks, selectedId]);
   return (
-    <div className="chat">
+    <div className="chat" onKeyDown={(e) => {
+      // Esc anywhere in the chat stops the agent (suggestion lists and menus handle their own Esc first)
+      if (e.key !== 'Escape' || e.defaultPrevented || !task || (task.status !== 'running' && task.status !== 'queued')) return;
+      e.preventDefault(); e.stopPropagation();
+      void actions.cancelTask(task.id);
+      notify('info', t('Agent stopped'));
+    }}>
       <TaskSwitcher tasks={tasks} current={task} />
       {task && <SubagentStrip task={task} tasks={tasks} />}
       {task ? <Feed task={task} /> : <Empty />}
@@ -173,13 +179,24 @@ function Feed({ task }: { task: Task }) {
   const blocks = useMemo(() => buildBlocks(task.events), [task.events]);
   const busy = task.status === 'running' || task.status === 'queued';
   const openQ = !!task.question && task.question.answer == null;
-  useEffect(() => { const el = scroller.current; if (el && stick.current) el.scrollTop = el.scrollHeight; }, [task.events.length, perms.length]);
+  useEffect(() => { const el = scroller.current; if (el && stick.current) el.scrollTop = el.scrollHeight; }, [task.events.length, perms.length, task.later?.length]);
   return (
     <div className="feed" ref={scroller} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }}>
       {blocks.map((b, i) => b.kind === 'steps'
         ? <Steps key={i} steps={b.steps} images={b.images} live={busy && i === blocks.length - 1} />
         : <Message key={i} e={b.e} task={task} />)}
       {perms.map((p) => <PermissionCard key={p.id} p={p} />)}
+      {(task.later || []).map((m, i) => m.steered ? null : (
+        <div key={'q' + i} className="msg-user queued">
+          <div className="queued-head"><span>{t('Queued — sent when the agent finishes')}</span>
+            <span className="row gap4">
+              <button className="link" onClick={() => actions.sendQueuedNow(task.id, i)} title={t('Send it into the current step now')}>{t('Send now')}</button>
+              <button className="queued-x" onClick={() => actions.dropQueued(task.id, i)} aria-label={t('Remove')} title={t('Remove')}><Icon name="x" size={10} /></button>
+            </span>
+          </div>
+          {userText(m.prompt)}
+        </div>
+      ))}
       {busy && !perms.length && !openQ && <div className="working"><span className="spinner" /> {task.status === 'queued' ? t('queued') : task.waiting ? t('waiting for its sub-agents') : t('working')}</div>}
       {!busy && (
         <div className="task-foot">
@@ -464,15 +481,23 @@ function Composer({ task }: { task: Task | null }) {
     el.style.height = Math.min(220, el.scrollHeight) + 'px';
   }, [draft]);
   useEffect(() => { if (draft || ctx.length) ref.current?.focus(); }, [draft === '', ctx.length]);
-  /** how: send (idle) · interrupt (busy, default) · later (busy, after the current step) */
-  const send = async (how: 'send' | 'interrupt' | 'later' = 'send') => {
+  /**
+   * how, while the agent works: queue (Enter, default — sent when it finishes) · now (⌘/Ctrl+Enter — into its current
+   * step) · interrupt (stop the step and continue from this message). Idle: a follow-up / a new task.
+   * The composer clears at once; the request goes out in the background.
+   */
+  const send = (how: 'queue' | 'now' | 'interrupt' = 'queue') => {
     const text = withContext(draft.trim(), ctx);
     if (!draft.trim() && !ctx.length) return;
-    if (!task) await actions.startTask(text);
-    else if (how === 'interrupt') await actions.interrupt(task.id, text);
-    else if (busy && how !== 'later') await actions.steer(task.id, text);
-    else await actions.followUp(task.id, text);
     setState({ chatDraft: '', chatContext: [] });
+    const restore = (e: unknown) => { setState((s) => ({ chatDraft: s.chatDraft || draft })); notify('error', (e as Error).message); };
+    let p: Promise<unknown>;
+    if (!task) p = actions.startTask(text);
+    else if (!busy) p = actions.followUp(task.id, text);
+    else if (answering || how === 'now') p = actions.steer(task.id, text); // typed while it asks = the answer
+    else if (how === 'interrupt') p = actions.interrupt(task.id, text);
+    else p = actions.queueMessage(task.id, text);
+    p.catch(restore);
   };
   const missing = agents && !agents[agent];
   const empty = !draft.trim() && !ctx.length;
@@ -503,6 +528,7 @@ function Composer({ task }: { task: Task | null }) {
       onDrop={(e) => { if (!e.dataTransfer.files.length) return; e.preventDefault(); setDropping(false); addRefFiles(Array.from(e.dataTransfer.files)); }}>
       {dropping && <div className="composer-drop">{t('Drop — it becomes a reference and goes with this message')}</div>}
       <ChatRefs />
+      <SceneActions />
       {missing && <div className="composer-warn">{t('CLI “{agent}” not found in PATH', { agent })}</div>}
       {ctx.length > 0 && (
         <div className="ctx-chips">
@@ -522,7 +548,7 @@ function Composer({ task }: { task: Task | null }) {
         </div>
       )}
       <textarea ref={ref} rows={1} value={draft}
-        placeholder={task?.question && task.question.answer == null && busy ? t('Answer the agent (or pick an option above)…') : busy ? t('Add an instruction — the agent keeps working and takes it into account (Enter)…') : ctx.some((c) => c.key.startsWith('action:')) ? t('What exactly should be done or changed? Enter — send') : task ? t('Continue…') : ctx.length ? t('What to do with the selection?') : t('Describe what to do · @ scenes · # media · / commands')}
+        placeholder={task?.question && task.question.answer == null && busy ? t('Answer the agent (or pick an option above)…') : busy ? t('Queue a message (Enter) · send now ⌘Enter · stop Esc') : ctx.some((c) => c.key.startsWith('action:')) ? t('What exactly should be done or changed? Enter — send') : task ? t('Continue…') : ctx.length ? t('What to do with the selection?') : t('Describe what to do · @ scenes · # media · / commands')}
         onChange={(e) => { setState({ chatDraft: e.target.value }); setCaret(e.target.selectionStart ?? e.target.value.length); }}
         onSelect={(e) => setCaret((e.target as HTMLTextAreaElement).selectionStart ?? 0)}
         onPaste={(e) => { const files = Array.from(e.clipboardData.files || []).filter((f) => /^(image|video|audio)\//.test(f.type)); if (files.length) { e.preventDefault(); addRefFiles(files); } }}
@@ -531,14 +557,17 @@ function Composer({ task }: { task: Task | null }) {
             if (e.key === 'ArrowDown') { e.preventDefault(); setHi((h) => (h + 1) % sug.items.length); return; }
             if (e.key === 'ArrowUp') { e.preventDefault(); setHi((h) => (h - 1 + sug.items.length) % sug.items.length); return; }
             if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pick(sug.items[hi]); return; }
-            if (e.key === 'Escape') { e.preventDefault(); setDismissed(draft); return; }
+            if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setDismissed(draft); return; }
           }
-          if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+          if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(e.metaKey || e.ctrlKey ? 'now' : 'queue'); }
         }} />
       {busy && !empty && !answering && (
         <div className="composer-hint">
-          <span>{t('Enter — the agent takes it into account at its next step')}</span>
-          <button className="link" onClick={() => send('interrupt')} title={t('Stop the current step and restart from your message')}>{t('Restart with this')}</button>
+          <span>{t('Enter — queued until the agent finishes')}</span>
+          <span className="row gap6">
+            <button className="link" onClick={() => send('now')} title={t('The agent takes it into account at its next step, without stopping (⌘/Ctrl+Enter)')}>{t('Send now')}</button>
+            <button className="link" onClick={() => send('interrupt')} title={t('Stop the current step and continue from your message')}>{t('Interrupt & send')}</button>
+          </span>
         </div>
       )}
       <div className="composer-bar">
@@ -548,8 +577,8 @@ function Composer({ task }: { task: Task | null }) {
           <button className={'auto-pill' + (autopilot ? ' on' : '')} aria-pressed={autopilot} onClick={() => actions.setAutopilot(!autopilot)} title={autopilot ? t('Autopilot: the agent decides everything itself and explains its choices') : t('The agent may ask you and show drafts to choose a direction — click for autopilot')}>{t('Autopilot')}</button>
         </div>
         <div className="row gap6">
-          {busy && <button className="send stop" onClick={() => actions.cancelTask(task!.id)} title={t('Stop completely')} aria-label={t('Stop')}><Icon name="stop" size={10} /></button>}
-          <button className="send" disabled={empty} onClick={() => send()} title={busy ? t('The agent keeps working and takes your message into account at its next step (Enter)') : 'Enter'}><Icon name="arrowUp" size={14} /></button>
+          {busy && <button className="send stop" onClick={() => actions.cancelTask(task!.id)} title={t('Stop the agent (Esc)')} aria-label={t('Stop')}><Icon name="stop" size={10} /></button>}
+          <button className="send" disabled={empty} onClick={() => send()} title={busy ? t('Queue — sent when the agent finishes (Enter)') : 'Enter'}><Icon name="arrowUp" size={14} /></button>
         </div>
       </div>
     </div>

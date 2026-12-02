@@ -20,22 +20,28 @@ export function itemInput(item: Item, project: Project): ClipInput {
  * Fast transparent frame capture through CDP (≈1.7× faster than page.screenshot):
  * transparent default background + optimizeForSpeed PNG encoding.
  */
-export async function makeCapturer(page: Page) {
+export async function makeCapturer(page: Page, o: CaptureOptions = {}) {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } });
+  const vp = page.viewportSize();
+  // scaled capture: Chromium downsamples while capturing — previews and stills need a fraction of the pixels
+  const clip = o.scale && o.scale !== 1 && vp ? { x: 0, y: 0, width: vp.width, height: vp.height, scale: o.scale } : undefined;
+  const fmt = o.jpeg ? { format: 'jpeg' as const, quality: o.jpeg } : { format: 'png' as const };
   return async (): Promise<Buffer> => {
-    const r = await cdp.send('Page.captureScreenshot', { format: 'png', optimizeForSpeed: true, fromSurface: true, captureBeyondViewport: false });
+    const r = await cdp.send('Page.captureScreenshot', { ...fmt, optimizeForSpeed: true, fromSurface: true, captureBeyondViewport: false, ...(clip ? { clip } : {}) });
     return Buffer.from(r.data, 'base64');
   };
 }
+/** capture at a fraction of the viewport (0.5 = half width) and/or as JPEG (quality 1–100; no alpha) */
+export interface CaptureOptions { scale?: number; jpeg?: number }
 
 const seekTo = (page: Page, t: number) => page.evaluate((t) => (window as any).__studio.seek(t), t);
 
 /** render PNG frames of a clip at the given local times */
-export async function renderClipFrames(url: string, size: { width: number; height: number }, times: number[]): Promise<{ frames: Buffer[]; errors: string[] }> {
+export async function renderClipFrames(url: string, size: { width: number; height: number }, times: number[], capOpts: CaptureOptions = {}): Promise<{ frames: Buffer[]; errors: string[] }> {
   return withPage(size, async (page, errors) => {
     await openClip(page, url, errors);
-    const capture = await makeCapturer(page);
+    const capture = await makeCapturer(page, capOpts);
     const frames: Buffer[] = [];
     for (const t of times) {
       await seekTo(page, t);

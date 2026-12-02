@@ -40,25 +40,36 @@ export const BROWSERS_DIR = path.join(HOME_DIR, 'browsers');
 for (const d of [HOME_DIR, LIBRARY_DIR, path.join(LIBRARY_DIR, 'clips'), path.join(LIBRARY_DIR, 'music'), USER_SKILLS_DIR, PROJECTS_DIR]) fs.mkdirSync(d, { recursive: true });
 
 const SETTINGS_FILE = path.join(HOME_DIR, 'settings.json');
+// defaults sized to the machine's memory, not just its cores: every render page is a Chromium renderer at full HD
+// (~150–300 MB) and every agent a CLI process (~200–400 MB) — 6 pages + 3 agents swapped an 8 GB laptop to a crawl
+const MEM_GB = os.totalmem() / 2 ** 30;
 const DEFAULT_SETTINGS: Settings = {
   defaultAgent: 'claude',
   permissionMode: 'auto',
-  parallelTasks: 3,
+  parallelTasks: MEM_GB <= 9 ? 2 : 3,
   subagents: true,
-  maxSubagents: 3,
-  renderWorkers: Math.max(2, Math.min(6, os.cpus().length - 2)),
+  maxSubagents: MEM_GB <= 9 ? 2 : 3,
+  renderWorkers: Math.max(1, Math.min(6, os.cpus().length - 2, Math.floor(MEM_GB / 4))),
   transcribeModel: 'Xenova/whisper-base',
 };
+// settings are read on hot paths (every render page, every agent step): parse the file only when it changed
+let settingsCache: { mtime: number; s: Settings } | null = null;
 export function getSettings(): Settings {
+  let mtime = -1;
+  try { mtime = fs.statSync(SETTINGS_FILE).mtimeMs; } catch {}
+  if (settingsCache && settingsCache.mtime === mtime) return { ...settingsCache.s };
+  let s: Settings;
   try {
-    const s = { ...DEFAULT_SETTINGS, ...JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) };
+    s = { ...DEFAULT_SETTINGS, ...JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) };
     if (!['auto', 'acceptEdits', 'bypassPermissions'].includes(s.permissionMode)) s.permissionMode = 'auto';
-    return s;
-  } catch { return { ...DEFAULT_SETTINGS }; }
+  } catch { s = { ...DEFAULT_SETTINGS }; }
+  settingsCache = { mtime, s };
+  return { ...s };
 }
 export function saveSettings(s: Partial<Settings>) {
   const next = { ...getSettings(), ...s };
   fs.writeFileSync(SETTINGS_FILE, JSON.stringify(next, null, 2));
+  settingsCache = null;
   return next;
 }
 

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Item, Project, Track } from '../../../shared/types';
-import { useStore, usePlayhead, setState, getState, actions, seek, time, projectEnd, api, fmtTime, notify, projectBase } from '../store';
+import { useStore, setState, getState, actions, seek, time, projectEnd, api, fmtTime, notify, projectBase } from '../store';
 import { Icon } from './Icon';
 import { applyTransition } from './FxLibrary';
 import { t } from '../i18n';
@@ -103,10 +103,13 @@ export function Timeline({ project }: { project: Project }) {
 
   // scrubbing on ruler
   const scrub = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
     seek(xToT(e.clientX));
+    document.body.classList.add('scrubbing');
     const move = (ev: PointerEvent) => seek(xToT(ev.clientX));
     window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', () => window.removeEventListener('pointermove', move), { once: true });
+    window.addEventListener('pointerup', () => { window.removeEventListener('pointermove', move); document.body.classList.remove('scrubbing'); }, { once: true });
   };
 
   // ⌘/Ctrl + wheel (and trackpad pinch) zooms the timeline. A native non-passive listener: React's wheel handler is
@@ -210,7 +213,7 @@ export function Timeline({ project }: { project: Project }) {
             <div className="tl-ruler" style={{ width }} onPointerDown={scrub}>
               {scenes.map((sc, i) => (
                 <div key={sc.id} className={`tl-scene st-${sc.status}`} style={{ left: sc.start * zoom + 1, width: Math.max(2, sc.duration * zoom - 2) }} title={`${i + 1}. ${sc.title}`}
-                  onPointerDown={(e) => { e.stopPropagation(); seek(sc.start + 0.001); }}>
+                  onDoubleClick={() => seek(sc.start + 0.001)}>
                   <span>{i + 1}. {sc.title}</span>
                 </div>
               ))}
@@ -244,7 +247,7 @@ export function Timeline({ project }: { project: Project }) {
               </div>
             </div>
           ))}
-          <Playhead zoom={zoom} />
+          <Playhead zoom={zoom} onGrab={scrub} />
         </div>
       </div>
     </div>
@@ -254,9 +257,16 @@ export function Timeline({ project }: { project: Project }) {
 /** default track names are stored in English ("Graphics 2"); show them in the UI language, keep custom names as typed */
 const trackLabel = (name: string) => name.replace(/^(Graphics|Video|Audio|Music)(?=$| \d+$)/, (w) => t(w));
 
-function Playhead({ zoom }: { zoom: number }) {
-  const t = usePlayhead();
-  return <div className="tl-playhead" style={{ left: HEADER_W + t * zoom }} />;
+/** moved straight in the DOM on every tick: no React render 60 times a second while playing */
+function Playhead({ zoom, onGrab }: { zoom: number; onGrab: (e: React.PointerEvent) => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const move = (t: number) => { if (ref.current) ref.current.style.left = `${HEADER_W + t * zoom}px`; };
+    move(time.get());
+    return time.sub(move);
+  }, [zoom]);
+  // the head is a handle: grab it and drag (the line itself lets clicks through to the clips)
+  return <div ref={ref} className="tl-playhead" style={{ left: HEADER_W + time.get() * zoom }}><div className="tl-playhead-grip" onPointerDown={(e) => { e.stopPropagation(); onGrab(e); }} /></div>;
 }
 
 function TlItem({ item, zoom, selected, dragging, onDown }: { item: Item; zoom: number; selected: boolean; dragging: boolean; onDown: (e: React.PointerEvent, mode: 'move' | 'left' | 'right') => void }) {

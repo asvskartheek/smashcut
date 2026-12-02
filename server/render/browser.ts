@@ -107,7 +107,10 @@ export function getBrowser(): Promise<Browser> {
       const info = await ensureBrowser();
       return chromium.launch({
         executablePath: info.executablePath,
-        args: ['--autoplay-policy=no-user-gesture-required', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--font-render-hinting=none'],
+        args: ['--autoplay-policy=no-user-gesture-required', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--font-render-hinting=none',
+          // a render browser needs none of the browser services: less memory, no background network or CPU
+          '--mute-audio', '--no-first-run', '--disable-extensions', '--disable-background-networking', '--disable-component-update', '--disable-default-apps',
+          '--disable-sync', '--disable-breakpad', '--disable-domain-reliability', '--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,CalculateNativeWinOcclusion'],
       });
     })();
     browserP.then((b) => { lastLaunchError = null; b.on('disconnected', () => { browserP = null; }); })
@@ -116,18 +119,40 @@ export function getBrowser(): Promise<Browser> {
   return browserP;
 }
 
+// the render browser (a main process + GPU + renderers: 300–600 MB) is closed when nothing has rendered for a while
+// and launched again on the next render (~0.5 s); it used to live as long as the editor
+const IDLE_CLOSE_MS = Number(process.env.STUDIO_BROWSER_IDLE_MS) || 60_000;
+let idleTimer: NodeJS.Timeout | null = null;
+function cancelIdleClose() { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } }
+function scheduleIdleClose() {
+  cancelIdleClose();
+  idleTimer = setTimeout(async () => {
+    idleTimer = null;
+    if (sem.active > 0 || !browserP) return;
+    const b = await browserP.catch(() => null);
+    if (sem.active > 0) return;
+    browserP = null;
+    await b?.close().catch(() => {});
+  }, IDLE_CLOSE_MS);
+  idleTimer.unref?.();
+}
+
 class Semaphore {
   private queue: (() => void)[] = [];
-  private active = 0;
+  active = 0;
+  get waiting() { return this.queue.length; }
   constructor(private max: () => number) {}
   async acquire() {
+    cancelIdleClose();
     if (this.active < this.max()) { this.active++; return; }
     await new Promise<void>((r) => this.queue.push(r));
     this.active++;
   }
-  release() { this.active--; const n = this.queue.shift(); if (n) n(); }
+  release() { this.active--; const n = this.queue.shift(); if (n) n(); else if (this.active === 0) scheduleIdleClose(); }
 }
 const sem = new Semaphore(() => getSettings().renderWorkers);
+/** pages rendering or waiting for a slot right now (background work such as gallery previews yields to them) */
+export const renderLoad = () => sem.active + sem.waiting;
 
 /** run fn with a fresh page of the given viewport; limited by renderWorkers */
 /**

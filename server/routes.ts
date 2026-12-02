@@ -25,13 +25,13 @@ import { itemBefore, itemAfter, designEdit, exported } from './taste/signals.ts'
 import { getTask } from './agents/runner.ts';
 import { rateTask } from './agents/runner.ts';
 import { recordTaste, sceneTaste, tasteStatus, saveTasteProfile, distillTaste, forgetTaste } from './taste/memory.ts';
-import { startTask, followUp, cancelTask, listTasks, taskEvent, setFocus, interruptTask, steerTask, takeSteer, setTaskOptions, askUser, answerOf, answerQuestion, delegateTask, waitSubagents, children } from './agents/runner.ts';
+import { startTask, followUp, cancelTask, dropQueued, sendQueuedNow, listTasks, taskEvent, setFocus, interruptTask, steerTask, takeSteer, setTaskOptions, askUser, answerOf, answerQuestion, delegateTask, waitSubagents, children } from './agents/runner.ts';
 import { getScript, saveScript, patchScene, STAGES } from './script.ts';
 import { getDesign, saveDesign } from './design.ts';
 import { boardFrame } from './render/board.ts';
 import { listVoices, tts, MODELS, apiKey } from './voice/elevenlabs.ts';
 import { voiceScene, cleanupTakes, voicePace } from './voice/voiceover.ts';
-import { listInspiration, getInspiration, inspirationThumb, inspirationPreview, inspirationPreviewPath, searchInspiration, inspirationCategories } from './inspiration.ts';
+import { listInspiration, getInspiration, inspirationThumb, inspirationPreview, inspirationPreviewPath, searchInspiration, inspirationCategories, isFeatured } from './inspiration.ts';
 import { projectTracks } from './tracks.ts';
 import { blenderBin, listScenes3d, getScene3d, createScene3d, render3d, listJobs3d, openInBlender } from './blender.ts';
 import { paceReport } from './voice/speech.ts';
@@ -289,6 +289,13 @@ export async function registerRoutes(app: FastifyInstance) {
 
   // ---------- state & projects ----------
   app.get('/api/state', async () => state());
+  // just the file lists (clips, music, media, exports): refetched whenever project files change — /api/state also
+  // carries every task with its events and used to be pulled again on each save an agent made
+  app.get('/api/lists', async () => {
+    if (!hasProject()) return { clips: [], music: [], media: [], exports: [] };
+    const store = cur();
+    return { clips: store.listClips(), music: store.listMusic(), media: store.listMedia(), exports: listExports() };
+  });
   app.get('/api/projects', async () => {
     const dirs = fs.existsSync(PROJECTS_DIR) ? fs.readdirSync(PROJECTS_DIR).map((d) => path.join(PROJECTS_DIR, d)).filter((d) => ProjectStore.exists(d)) : [];
     const all = [...new Set([...getRecents(), ...dirs])];
@@ -462,7 +469,8 @@ export async function registerRoutes(app: FastifyInstance) {
   app.post<{ Params: { id: string } }>('/api/3d/:id/open', async (req) => { need(); return openInBlender(req.params.id); });
 
   // ---------- inspiration (curated real-world motion: link + breakdown) ----------
-  app.get('/api/inspiration', async () => listInspiration().map(({ breakdown, ...x }) => ({ ...x, breakdown: breakdown.slice(0, 280) })));
+  // the wall needs titles, tags and takes; the breakdown (and the cover URL — the UI shows our cached copy) is fetched per entry
+  app.get('/api/inspiration', async () => listInspiration().map(({ breakdown: _b, thumb: _t, license: _l, aka: _a, ...x }) => ({ ...x, breakdown: '' })));
   // for agents: search the inspiration library (motion graphics + editing) — to learn principles, never to copy
   app.get<{ Querystring: { q?: string; group?: string; category?: string; limit?: string } }>('/api/agent/inspiration', async (req) => ({
     rule: 'Learn the principle (pacing, structure, technique, why it works) and apply it in THIS project\'s own style, story and design system. Never recreate a piece 1:1: no copied shots, layouts, copy, characters, music, logos or brand assets.',
@@ -474,7 +482,8 @@ export async function registerRoutes(app: FastifyInstance) {
   app.get<{ Params: { id: string } }>('/api/inspiration/:id/thumb', async (req, reply) => {
     const f = await inspirationThumb(req.params.id);
     if (!f) return reply.code(404).send({ error: 'no preview' });
-    reply.header('cache-control', 'max-age=60').type('image/png');
+    const ext = path.extname(f).slice(1).toLowerCase();
+    reply.header('cache-control', 'max-age=3600').type(ext === 'jpg' ? 'image/jpeg' : `image/${ext || 'png'}`);
     return fs.createReadStream(f);
   });
   /** looping preview of a moving mini-scene; 202 while it is being rendered (the UI shows the still meanwhile), 404 for a still-only entry */
@@ -617,7 +626,10 @@ export async function registerRoutes(app: FastifyInstance) {
   app.put<{ Body: { profile: string } }>('/api/taste', async (req) => saveTasteProfile(String(req.body?.profile ?? '')));
   app.post('/api/taste/distill', async () => { const r = await distillTaste(true); return { ...tasteStatus(), distilled: r.events }; });
   app.delete('/api/taste', async () => forgetTaste());
-  app.post<{ Params: { id: string } }>('/api/tasks/:id/cancel', async (req) => { cancelTask(req.params.id); return { ok: true }; });
+  app.post<{ Params: { id: string } }>('/api/tasks/:id/cancel', async (req) => { const queued = cancelTask(req.params.id); return { ok: true, queued: queued.map((m) => m.prompt) }; });
+  // queued messages (sent when the agent finishes): remove one, or send it into the current step now
+  app.delete<{ Params: { id: string; i: string } }>('/api/tasks/:id/later/:i', async (req) => { dropQueued(req.params.id, Number(req.params.i)); return { ok: true }; });
+  app.post<{ Params: { id: string; i: string } }>('/api/tasks/:id/later/:i/now', async (req) => { sendQueuedNow(req.params.id, Number(req.params.i)); return { ok: true }; });
   app.get('/api/agents/check', async () => {
     const check = async (cmd: string) => { try { const r = await run(cmd, ['--version']); return r.code === 0 ? r.stdout.trim().split('\n')[0] : null; } catch { return null; } };
     return { claude: await check('claude'), codex: await check('codex') };
@@ -755,8 +767,8 @@ export async function registerRoutes(app: FastifyInstance) {
       id: r.id, kind: r.kind, title: r.title, note: r.note || undefined,
       scenes: (r.sceneIds || []).map((id) => { const i = scenes.findIndex((s) => s.id === id); return i >= 0 ? `${i + 1}:${scenes[i].title} (${id})` : id; }),
       appliesTo: r.sceneIds?.length ? 'listed scenes' : 'the whole video',
-      ...(r.kind === 'inspiration' ? (() => { const x = getInspiration(r.ref); return x ? { by: x.by, year: x.year, url: x.url, take: x.take, techniques: x.techniques, breakdown: x.breakdown, demo: `gallery/inspiration/${x.id}/clip.js` } : {}; })() : {}),
-      howToRead: r.kind === 'inspiration' ? '`take` is the ONE thing to borrow from this piece; `demo` is our own mini-scene that re-creates just that (a clip package: read its clip.js to see how it is built). The breakdown describes the whole piece — apply the technique in the project style (never copy the brand/assets). If the URL is a video link, watch_video {url} lets you see its edit and motion.' : r.kind === 'technique' ? `get_technique {id: "${r.ref}"}` : r.kind === 'music-technique' ? `get_technique {id: "${r.ref}", kind: "music"}` : r.kind === 'media' ? (/\.(mp4|mov|webm|mkv|m4v)$/i.test(r.ref) ? `video: watch_video {file:"media/${r.ref}"} — shots, contact sheet, motion strips, sound and the rhythm of the edit` : `Read media/${r.ref} (look at it)`) : `WebFetch ${r.ref} to read the page; run_media_tool {op:"import_url", params:{url:"${r.ref}"}} brings its image (pick=all: every picture, pick=video / video sites: the video) into media/ to look at or use; a video link / page with a video: watch_video {url:"${r.ref}"} to see its edit, motion and sound`,
+      ...(r.kind === 'inspiration' ? (() => { const x = getInspiration(r.ref); return x ? { by: x.by, year: x.year, url: x.url, ...(x.take ? { take: x.take } : {}), techniques: x.techniques, breakdown: x.breakdown, ...(isFeatured(x) ? { demo: `gallery/inspiration/${x.id}/clip.js` } : {}) } : {}; })() : {}),
+      howToRead: r.kind === 'inspiration' ? '`take` (when present) is the ONE thing to borrow from this piece; `demo` (when present) is our own mini-scene that re-creates just that (a clip package: read its clip.js to see how it is built); otherwise the techniques list says what to learn. The breakdown describes the whole piece — apply the technique in the project style (never copy the brand/assets). If the URL is a video link, watch_video {url} lets you see its edit and motion.' : r.kind === 'technique' ? `get_technique {id: "${r.ref}"}` : r.kind === 'music-technique' ? `get_technique {id: "${r.ref}", kind: "music"}` : r.kind === 'media' ? (/\.(mp4|mov|webm|mkv|m4v)$/i.test(r.ref) ? `video: watch_video {file:"media/${r.ref}"} — shots, contact sheet, motion strips, sound and the rhythm of the edit` : `Read media/${r.ref} (look at it)`) : `WebFetch ${r.ref} to read the page; run_media_tool {op:"import_url", params:{url:"${r.ref}"}} brings its image (pick=all: every picture, pick=video / video sites: the video) into media/ to look at or use; a video link / page with a video: watch_video {url:"${r.ref}"} to see its edit, motion and sound`,
     }));
   });
 

@@ -63,6 +63,8 @@ export interface State {
   /** param → design token the runtime bound it to (per timeline item) */
   clipBindings: Record<string, Record<string, string>>;
   playing: boolean;
+  /** playback speed (fast forward): 1, 1.5, 2, 4, 8 */
+  rate: number;
   dialog: null | 'projects' | 'settings' | 'export' | 'version' | { compare: { clipId: string; sha: string } };
   agent: AgentKind;
   /** model per agent and reasoning effort picked in the chat ('' = the Settings default) */
@@ -80,7 +82,7 @@ const initial: State = {
   view: (() => { try { const v = localStorage.getItem('view'); return v === 'board' || v === 'edit' || v === 'nodes' ? v : 'story'; } catch { return 'story'; } })() as View,
   screen: new URLSearchParams(location.search).get('p') || /render\.html$/.test(location.pathname) ? 'editor' : 'home', references: [], render3d: [], sceneSelection: [], chatModel: (() => { try { return { claude: '', codex: '', ...JSON.parse(localStorage.getItem('chatModel') || '{}') }; } catch { return { claude: '', codex: '' }; } })(), chatEffort: (() => { try { return (localStorage.getItem('chatEffort') || '') as any; } catch { return ''; } })(), chatAutopilot: (() => { try { return localStorage.getItem('autopilot') === '1'; } catch { return false; } })(), timelineOpen: (() => { try { return localStorage.getItem('tlopen') === '1'; } catch { return false; } })(), sideTab: 'agent', followAgent: (() => { try { return localStorage.getItem('follow') !== '0'; } catch { return true; } })(), lightbox: null, chatContext: [], boardSelection: [], boardNotes: [], recordJobs: [], prompter: null, takesVersion: 0,
   selectedItemId: null, selectedCommentId: null, selectedTaskId: null, commentMode: false, rightTab: 'agent', leftTab: 'gallery', zoom: 60, snap: (() => { try { return localStorage.getItem('tl.snap') !== '0'; } catch { return true; } })(),
-  fileVersion: {}, clipErrors: {}, clipBindings: {}, playing: false, dialog: null, agent: 'claude', chatDraft: '',
+  fileVersion: {}, clipErrors: {}, clipBindings: {}, playing: false, rate: 1, dialog: null, agent: 'claude', chatDraft: '',
 };
 
 let state: State = initial;
@@ -106,6 +108,13 @@ export const time = {
 export function usePlayhead(): number {
   return useSyncExternalStore((cb) => time.sub(cb), () => playhead);
 }
+/**
+ * A value derived from the playhead (a boolean, a frame number, a key): the component re-renders only when it changes,
+ * not 60 times a second while playing. `sel` must return a primitive.
+ */
+export function usePlayheadSel<T extends string | number | boolean | null>(sel: (t: number) => T): T {
+  return useSyncExternalStore((cb) => time.sub(cb), () => sel(playhead));
+}
 
 let raf = 0;
 let t0 = 0, p0 = 0;
@@ -116,7 +125,7 @@ export function play() {
   t0 = performance.now(); p0 = playhead;
   setState({ playing: true });
   const tick = () => {
-    const t = p0 + (performance.now() - t0) / 1000;
+    const t = p0 + ((performance.now() - t0) / 1000) * getState().rate;
     const end = projectEnd(getState().project!);
     if (t >= end) { time.set(end); pause(); return; }
     time.set(t);
@@ -126,6 +135,19 @@ export function play() {
 }
 export function pause() { cancelAnimationFrame(raf); setState({ playing: false }); }
 export function togglePlay() { getState().playing ? pause() : play(); }
+export const RATES = [1, 1.5, 2, 4, 8];
+/** playback speed; keeps the playhead where it is when it changes mid-play */
+export function setRate(r: number) {
+  const rate = Math.max(0.25, Math.min(8, r));
+  if (getState().playing) { p0 = playhead; t0 = performance.now(); }
+  setState({ rate });
+}
+/** jump by seconds (clamped to the edit), keeps playing if it was */
+export function skip(sec: number) {
+  const s = getState();
+  if (!s.project) return;
+  seek(Math.max(0, Math.min(projectEnd(s.project), playhead + sec)));
+}
 export function seek(t: number) {
   const s = getState();
   const fps = s.project?.fps || 30;
@@ -203,8 +225,33 @@ export async function refresh() {
 export async function refreshTiming() { setState({ timing: await api('GET', '/api/timing') }); }
 export async function refreshGallery() { setState({ gallery: await api('GET', '/api/gallery') }); }
 async function refreshLists() {
-  const s = await api('GET', '/api/state');
+  const s = await api<any>('GET', '/api/lists');
   setState({ clips: s.clips, music: s.music, media: s.media, exports: s.exports });
+}
+
+// agent stream events arrive many times a second; applying each one re-rendered every panel that shows tasks
+// (chat, storyboard, viewer, board). They are buffered and applied together, at most ~8 times a second.
+const MAX_CLIENT_EVENTS = 600;
+let pendingEvents = new Map<string, any[]>();
+let eventsTimer: any = null;
+function flushTaskEvents() {
+  eventsTimer = null;
+  const batch = pendingEvents;
+  pendingEvents = new Map();
+  if (!batch.size) return;
+  setState((s) => ({
+    tasks: s.tasks.map((t) => {
+      const add = batch.get(t.id);
+      if (!add) return t;
+      const events = t.events.concat(add);
+      return { ...t, events: events.length > MAX_CLIENT_EVENTS ? events.slice(-MAX_CLIENT_EVENTS) : events };
+    }),
+  }));
+}
+function queueTaskEvent(taskId: string, event: any) {
+  const list = pendingEvents.get(taskId);
+  if (list) list.push(event); else pendingEvents.set(taskId, [event]);
+  if (!eventsTimer) eventsTimer = setTimeout(flushTaskEvents, 120);
 }
 
 let ws: WebSocket | null = null;
@@ -244,11 +291,11 @@ function onEvent(ev: ServerEvent) {
       break;
     }
     case 'comments': setState({ comments: ev.comments }); break;
-    case 'task': setState((s) => {
+    case 'task': flushTaskEvents(); setState((s) => {
       const exists = s.tasks.some((t) => t.id === ev.task.id);
       return { tasks: exists ? s.tasks.map((t) => (t.id === ev.task.id ? ev.task : t)) : [ev.task, ...s.tasks] };
     }); break;
-    case 'task-event': setState((s) => ({ tasks: s.tasks.map((t) => (t.id === ev.taskId ? { ...t, events: [...t.events, ev.event] } : t)) })); break;
+    case 'task-event': queueTaskEvent(ev.taskId, ev.event); break;
     case 'export': setState((s) => ({ jobs: [...s.jobs.filter((j) => j.id !== ev.job.id), ev.job] })); if (ev.job.status === 'done') { scheduleLists(); notify('info', t('Export finished')); } if (ev.job.status === 'error') notify('error', t('Export failed: {error}', { error: ev.job.error?.slice(0, 300) })); break;
     case 'music': setState((s) => ({ music: s.music.some((m) => m.id === ev.music.id) ? s.music.map((m) => (m.id === ev.music.id ? ev.music : m)) : [...s.music, ev.music], fileVersion: { ...s.fileVersion, ['music:' + ev.music.id]: Date.now() } })); scheduleTiming(); break;
     case 'media': setState((s) => ({ media: s.media.some((m) => m.file === ev.media.file) ? s.media.map((m) => (m.file === ev.media.file ? ev.media : m)) : [...s.media, ev.media] })); scheduleTiming(); break;
@@ -367,7 +414,33 @@ export const actions = {
   setChatEffort(effort: State['chatEffort']) { try { localStorage.setItem('chatEffort', effort); } catch {} setState({ chatEffort: effort }); },
   /** message for a working agent that does not stop it — it sees it at its next step */
   steer(taskId: string, prompt: string, images: string[] = []) { return api('POST', `/api/tasks/${taskId}/steer`, { prompt, images }); },
-  cancelTask(taskId: string) { return api('POST', `/api/tasks/${taskId}/cancel`); },
+  /**
+   * Stop the agent (Esc in the chat, the stop button). Shown as stopped at once; messages that were queued for it
+   * come back into the composer so nothing typed is lost.
+   */
+  async cancelTask(taskId: string) {
+    const restore = (texts: string[]) => {
+      const back = texts.map((x) => x.replace(/\n*\(Write your replies and summaries for the user in [^)]*\)\s*$/, '').trim()).filter(Boolean);
+      if (back.length) setState((s) => ({ chatDraft: [s.chatDraft.trim(), ...back].filter(Boolean).join('\n\n') }));
+    };
+    const local = (getState().tasks.find((x) => x.id === taskId)?.later || []).filter((m) => !m.steered).map((m) => m.prompt);
+    setState((s) => ({ tasks: s.tasks.map((x) => (x.id === taskId && (x.status === 'running' || x.status === 'queued') ? { ...x, status: 'cancelled', later: [], waiting: false } : x)) }));
+    const r = await api<{ queued?: string[] }>('POST', `/api/tasks/${taskId}/cancel`).catch(() => ({ queued: local }));
+    restore(r.queued?.length ? r.queued : local);
+  },
+  /** queue a message for a working agent: sent when it finishes (shown at once as a queued bubble) */
+  queueMessage(taskId: string, prompt: string) {
+    setState((s) => ({ tasks: s.tasks.map((x) => (x.id === taskId ? { ...x, later: [...(x.later || []), { prompt, images: [] }] } : x)) }));
+    return api('POST', `/api/tasks/${taskId}/message`, { prompt, lang: getLocale(), ...modelOpts(taskId) });
+  },
+  dropQueued(taskId: string, i: number) {
+    setState((s) => ({ tasks: s.tasks.map((x) => (x.id === taskId ? { ...x, later: (x.later || []).filter((_, k) => k !== i) } : x)) }));
+    return api('DELETE', `/api/tasks/${taskId}/later/${i}`);
+  },
+  sendQueuedNow(taskId: string, i: number) {
+    setState((s) => ({ tasks: s.tasks.map((x) => (x.id === taskId ? { ...x, later: (x.later || []).filter((_, k) => k !== i) } : x)) }));
+    return api('POST', `/api/tasks/${taskId}/later/${i}/now`);
+  },
   setView(v: View) { try { localStorage.setItem('view', v); } catch {} setState({ view: v }); },
   setTimelineOpen(open: boolean) { try { localStorage.setItem('tlopen', open ? '1' : '0'); } catch {} setState({ timelineOpen: open }); },
   /** select scenes: plain click = only this one (or clear if it was the only one), shift/cmd = toggle */

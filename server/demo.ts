@@ -12,7 +12,8 @@ export async function createDemoProject(dir: string): Promise<string> {
   if (ProjectStore.exists(dir)) return dir;
   const store = await ProjectStore.create(dir, { name: 'Demo — Smashcut', duration: 20 });
   // background footage: generated animated gradient (so the demo works offline)
-  await run('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'gradients=s=1920x1080:d=20:speed=0.01:type=radial:c0=0x161a4d:c1=0x0a3a4a:c2=0x1e0c33:nb_colors=3:r=30,format=yuv420p,noise=alls=3:allf=t', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '20', store.p('media', 'demo-background.mp4')]);
+  // a soft gradient loses nothing at 640×360 (the player scales it up): ~1 s on first start instead of ~25 s on all cores
+  await run('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'gradients=s=640x360:d=20:speed=0.01:type=radial:c0=0x161a4d:c1=0x0a3a4a:c2=0x1e0c33:nb_colors=3:r=24,format=yuv420p,noise=alls=2:allf=t', '-c:v', 'libx264', '-preset', 'veryfast', '-threads', '2', '-pix_fmt', 'yuv420p', '-crf', '20', store.p('media', 'demo-background.mp4')]);
   const items: Item[] = [];
   const has = (kind: string, id: string) => fs.existsSync(path.join(GALLERY_DIR, kind, id));
   const addClip = (id: string, track: string, start: number, duration: number, params?: Record<string, unknown>) => {
