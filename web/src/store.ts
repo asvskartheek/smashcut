@@ -63,6 +63,8 @@ export interface State {
   /** param → design token the runtime bound it to (per timeline item) */
   clipBindings: Record<string, Record<string, string>>;
   playing: boolean;
+  /** playback speed (fast forward): 1, 1.5, 2, 4, 8 */
+  rate: number;
   dialog: null | 'projects' | 'settings' | 'export' | 'version' | { compare: { clipId: string; sha: string } };
   agent: AgentKind;
   /** model per agent and reasoning effort picked in the chat ('' = the Settings default) */
@@ -80,7 +82,7 @@ const initial: State = {
   view: (() => { try { const v = localStorage.getItem('view'); return v === 'board' || v === 'edit' || v === 'nodes' ? v : 'story'; } catch { return 'story'; } })() as View,
   screen: new URLSearchParams(location.search).get('p') || /render\.html$/.test(location.pathname) ? 'editor' : 'home', references: [], render3d: [], sceneSelection: [], chatModel: (() => { try { return { claude: '', codex: '', ...JSON.parse(localStorage.getItem('chatModel') || '{}') }; } catch { return { claude: '', codex: '' }; } })(), chatEffort: (() => { try { return (localStorage.getItem('chatEffort') || '') as any; } catch { return ''; } })(), chatAutopilot: (() => { try { return localStorage.getItem('autopilot') === '1'; } catch { return false; } })(), timelineOpen: (() => { try { return localStorage.getItem('tlopen') === '1'; } catch { return false; } })(), sideTab: 'agent', followAgent: (() => { try { return localStorage.getItem('follow') !== '0'; } catch { return true; } })(), lightbox: null, chatContext: [], boardSelection: [], boardNotes: [], recordJobs: [], prompter: null, takesVersion: 0,
   selectedItemId: null, selectedCommentId: null, selectedTaskId: null, commentMode: false, rightTab: 'agent', leftTab: 'gallery', zoom: 60, snap: (() => { try { return localStorage.getItem('tl.snap') !== '0'; } catch { return true; } })(),
-  fileVersion: {}, clipErrors: {}, clipBindings: {}, playing: false, dialog: null, agent: 'claude', chatDraft: '',
+  fileVersion: {}, clipErrors: {}, clipBindings: {}, playing: false, rate: 1, dialog: null, agent: 'claude', chatDraft: '',
 };
 
 let state: State = initial;
@@ -123,7 +125,7 @@ export function play() {
   t0 = performance.now(); p0 = playhead;
   setState({ playing: true });
   const tick = () => {
-    const t = p0 + (performance.now() - t0) / 1000;
+    const t = p0 + ((performance.now() - t0) / 1000) * getState().rate;
     const end = projectEnd(getState().project!);
     if (t >= end) { time.set(end); pause(); return; }
     time.set(t);
@@ -133,6 +135,25 @@ export function play() {
 }
 export function pause() { cancelAnimationFrame(raf); setState({ playing: false }); }
 export function togglePlay() { getState().playing ? pause() : play(); }
+export const RATES = [1, 1.5, 2, 4, 8];
+/** playback speed; keeps the playhead where it is when it changes mid-play */
+export function setRate(r: number) {
+  const rate = Math.max(0.25, Math.min(8, r));
+  if (getState().playing) { p0 = playhead; t0 = performance.now(); }
+  setState({ rate });
+}
+/** next speed up (fast forward): 1 → 1.5 → 2 → 4 → 8 → 1; starts playback when paused */
+export function fastForward() {
+  const s = getState();
+  if (!s.playing) { setRate(s.rate > 1 ? s.rate : 2); play(); return; }
+  setRate(RATES.find((r) => r > s.rate) ?? 1);
+}
+/** jump by seconds (clamped to the edit), keeps playing if it was */
+export function skip(sec: number) {
+  const s = getState();
+  if (!s.project) return;
+  seek(Math.max(0, Math.min(projectEnd(s.project), playhead + sec)));
+}
 export function seek(t: number) {
   const s = getState();
   const fps = s.project?.fps || 30;

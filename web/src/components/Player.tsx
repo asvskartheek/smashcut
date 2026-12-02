@@ -302,8 +302,12 @@ function VideoLayer({ item, muted, playing }: { item: Item; muted: boolean; play
       if (inside) v.volume = Math.max(0, Math.min(1, (item.volume ?? 1) * audioGain(item.fx, t - item.start, item.duration)));
       if (!inside) { if (!v.paused) v.pause(); return; }
       if (getState().playing) {
+        // fast forward: the element plays at the transport's speed (silent above 2×), so it doesn't fall behind and re-seek
+        const rate = getState().rate;
+        if (v.playbackRate !== rate) v.playbackRate = rate;
+        if (rate > 2) v.muted = true;
         if (v.paused) { v.currentTime = local; v.play().catch(() => {}); }
-        else if (Math.abs(v.currentTime - local) > 0.25) v.currentTime = local;
+        else if (Math.abs(v.currentTime - local) > 0.25 * Math.max(1, rate)) v.currentTime = local;
       } else {
         if (!v.paused) v.pause();
         if (Math.abs(v.currentTime - local) > 0.02) v.currentTime = local;
@@ -327,8 +331,11 @@ function AudioLayer({ item, src, playing, muted }: { item: Item; src: string; pl
       const local = t - item.start + item.in;
       if (inside) a.volume = Math.max(0, Math.min(1, (item.volume ?? 1) * audioGain(item.fx, t - item.start, item.duration)));
       if (!inside || !getState().playing) { if (!a.paused) a.pause(); return; }
+      const rate = getState().rate;
+      if (a.playbackRate !== rate) a.playbackRate = rate;
+      a.muted = muted || rate > 2; // fast forward above 2× is silent
       if (a.paused) { a.currentTime = local; a.play().catch(() => {}); }
-      else if (Math.abs(a.currentTime - local) > 0.15) a.currentTime = local;
+      else if (Math.abs(a.currentTime - local) > 0.15 * Math.max(1, rate)) a.currentTime = local;
     };
     sync(time.get());
     return time.sub(sync);

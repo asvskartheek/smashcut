@@ -375,7 +375,7 @@
   "New task": "Новая задача",
   "New version": "Новая версия",
   "News & broadcast": "Новости и эфир",
-  "Next frame (→)": "Кадр вперёд (→)",
+  "Next frame (.)": "Следующий кадр (.)",
   "no layers": "нет слоёв",
   "No tokens yet. The agent will design a palette, typography and motion tokens, and every clip will use them through CSS variables.": "Токены ещё не заданы. Агент спроектирует палитру, типографику и моушн-токены, и все клипы будут использовать их через CSS-переменные.",
   "None": "Нет",
@@ -416,7 +416,7 @@
   "Preparing frame snapshots and starting agents…": "Готовлю снапшоты кадров и запускаю агентов…",
   "Preset": "Пресет",
   "Previews and stickers, up to 20 fps, no sound": "Превью и стикеры, до 20 fps, без звука",
-  "Previous frame (←)": "Кадр назад (←)",
+  "Previous frame (,)": "Предыдущий кадр (,)",
   "Product & UI": "Продукт и UI",
   "Production": "Производство",
   "Project folder:": "Папка проекта:",
@@ -1249,5 +1249,8 @@
   "{a}–{b} s": "{a}–{b} с",
   "Where in the source this item starts (s) — trims its beginning": "С какого места исходника начинается этот фрагмент (с) — обрезает начало",
   "When it starts on the timeline (s)": "Когда начинается на таймлайне (с)",
-  "How long it plays (s)": "Сколько длится (с)"
+  "How long it plays (s)": "Сколько длится (с)",
+  "Back 10 s (←) · 20 s (⇧←)": "Назад на 10 с (←) · 20 с (⇧←)",
+  "Forward 10 s (→) · 20 s (⇧→)": "Вперёд на 10 с (→) · 20 с (⇧→)",
+  "Playback speed — click for {next}× (L fast forward, K normal)": "Скорость воспроизведения — нажмите для {next}× (L перемотка вперёд, K обычная)"
 }

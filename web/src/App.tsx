@@ -14,6 +14,7 @@ import { Home } from './components/Home';
 import { uniqueProjectName } from './components/HeroComposer';
 import { Storyboard, SelectionBar } from './components/Storyboard';
 import { SceneStrip, useTimelineHotkey } from './components/SceneStrip';
+import { useTransportKeys } from './transportKeys';
 import { Teleprompter } from './components/Teleprompter';
 import type { Project, Settings, Voice } from '../../shared/types';
 import { t, tn, LANGS, setLocale, useLocale, fmtNumber, type Lang } from './i18n';
@@ -46,6 +47,7 @@ export function App() {
   const [tlHeight, setTlHeight] = useState(() => Number(localStorage.getItem('tlh') || 240));
   const tlOpen = useStore((s) => s.timelineOpen);
   useTimelineHotkey();
+  useTransportKeys();
   useLandingView();
   if (screen === 'home') return (
     <div className="app-home">

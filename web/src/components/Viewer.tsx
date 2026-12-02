@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Comment, Project } from '../../../shared/types';
 import { Player } from './Player';
-import { useStore, usePlayheadSel, setState, getState, actions, togglePlay, seek, fmtTime, projectEnd, time } from '../store';
+import { useStore, usePlayheadSel, setState, getState, actions, togglePlay, seek, skip, setRate, RATES, fmtTime, projectEnd, time } from '../store';
 import { Icon } from './Icon';
 import { t, tn } from '../i18n';
 import { measureItem, type Box } from './LayoutPanel';
@@ -206,12 +206,8 @@ function Transport({ project }: { project: Project }) {
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable) return;
       const st = getState();
       if (st.libraryOpen || st.dialog || st.lightbox) return; // modals own the keyboard (Esc closes only them)
-      if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
-      else if (e.key === 'ArrowLeft') { e.preventDefault(); step(e.shiftKey ? -10 : -1); }
-      else if (e.key === 'ArrowRight') { e.preventDefault(); step(e.shiftKey ? 10 : 1); }
-      else if (e.key === 'Home') seek(0);
-      else if (e.key === 'End') seek(end);
-      else if (e.key.toLowerCase() === 'c' && !e.metaKey && !e.ctrlKey) setState((s) => ({ commentMode: !s.commentMode }));
+      // play / seek keys are global (transportKeys.ts); these act on the edit view
+      if (e.key.toLowerCase() === 'c' && !e.metaKey && !e.ctrlKey) setState((s) => ({ commentMode: !s.commentMode }));
       else if (e.key === 'Escape') setState((s) => (s.commentMode ? { commentMode: false } : s.selectedCommentId ? { selectedCommentId: null } : s.selectedItemId ? { selectedItemId: null } : { sceneSelection: [] }));
       else if ((e.key === 'Delete' || e.key === 'Backspace') && getState().selectedItemId) actions.removeItem(getState().selectedItemId!);
       else if (e.key.toLowerCase() === 's' && !e.metaKey && !e.ctrlKey && getState().selectedItemId) actions.split(getState().selectedItemId!, time.get());
@@ -223,15 +219,28 @@ function Transport({ project }: { project: Project }) {
     <div className="transport">
       <div className="tc mono">{fmtTime(ph, project.fps)}</div>
       <div className="row gap2 center">
-        <button className="icon-btn" title={t('Previous frame (←)')} onClick={() => step(-1)}><Icon name="stepBack" size={14} /></button>
+        <button className="icon-btn skip-btn" title={t('Back 10 s (←) · 20 s (⇧←)')} onClick={(e) => skip(e.shiftKey ? -20 : -10)}><Icon name="skipBack" size={13} /><span>10</span></button>
+        <button className="icon-btn" title={t('Previous frame (,)')} onClick={() => step(-1)}><Icon name="stepBack" size={14} /></button>
         <button className="play" title={playing ? t('Pause (Space)') : t('Play (Space)')} aria-label={playing ? t('Pause') : t('Play')} onClick={togglePlay}><Icon name={playing ? 'pause' : 'play'} size={15} /></button>
-        <button className="icon-btn" title={t('Next frame (→)')} onClick={() => step(1)}><Icon name="stepFwd" size={14} /></button>
+        <button className="icon-btn" title={t('Next frame (.)')} onClick={() => step(1)}><Icon name="stepFwd" size={14} /></button>
+        <button className="icon-btn skip-btn" title={t('Forward 10 s (→) · 20 s (⇧→)')} onClick={(e) => skip(e.shiftKey ? 20 : 10)}><span>10</span><Icon name="stepFwd" size={13} /></button>
+        <SpeedButton />
       </div>
       <div className="row gap4 end">
         <span className="tc mono muted">{fmtTime(end, project.fps)}</span>
         <button className={'icon-btn' + (commentMode ? ' on' : '')} title={t('Notes on the frame (C)')} onClick={() => setState({ commentMode: !commentMode })}><Icon name="comment" size={15} /></button>
       </div>
     </div>
+  );
+}
+
+/** fast forward: click cycles 1× → 1.5× → 2× → 4× → 8× (L); right-click / ⇧-click back to 1× */
+export function SpeedButton() {
+  const rate = useStore((s) => s.rate);
+  const next = RATES.find((r) => r > rate) ?? 1;
+  return (
+    <button className={'speed-btn mono' + (rate !== 1 ? ' on' : '')} title={t('Playback speed — click for {next}× (L fast forward, K normal)', { next })}
+      onClick={(e) => setRate(e.shiftKey ? 1 : next)} onContextMenu={(e) => { e.preventDefault(); setRate(1); }}>{rate}×</button>
   );
 }
 
