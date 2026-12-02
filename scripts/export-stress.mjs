@@ -185,13 +185,19 @@ try {
   const W = 64, H = 36;
   const raw = execFileSync('ffmpeg', ['-v', 'error', '-i', out, '-vf', `scale=${W}:${H}:flags=area`, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { maxBuffer: 1 << 30 });
   const fsz = W * H * 1.5, nOut = Math.floor(raw.length / fsz), chFrames = Math.round(chapterLen * p.fps);
+  const patch = (buf, k) => { let sum = 0, n = 0; for (let y = 12; y < 26; y++) for (let x = 52; x < 62; x++) { sum += buf[k * fsz + y * W + x]; n++; } return sum / n; };
+  // reference: the same patch of every source frame, decoded the same way (the generator itself can repeat a frame)
+  const ref = [];
+  for (let c = 0; c < CH; c++) {
+    const sb = execFileSync('ffmpeg', ['-v', 'error', '-i', path.join(media, `chapter${c}.mp4`), '-frames:v', String(chFrames + 1), '-vf', `scale=${W}:${H}:flags=area`, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { maxBuffer: 1 << 30 });
+    ref.push(Array.from({ length: Math.floor(sb.length / fsz) }, (_, k) => patch(sb, k)));
+  }
   let wrong = 0, black = 0; const wrongAt = [];
   for (let k = 0; k < nOut; k++) {
-    let sum = 0, n = 0;
-    for (let y = 12; y < 26; y++) for (let x = 52; x < 62; x++) { sum += raw[k * fsz + y * W + x]; n++; }
-    const got = sum / n, local = k % chFrames, want = 20 + ((local * 7) % 210);
+    const got = patch(raw, k), c = Math.min(CH - 1, Math.floor(k / chFrames)), local = k - c * chFrames;
+    const want = ref[c][Math.min(local, ref[c].length - 1)];
     if (got < 12) black++;
-    if (Math.abs(got - want) > 3.5) { wrong++; if (wrongAt.length < 10) wrongAt.push(`${k}: got ${got.toFixed(1)} want ${want}`); }
+    if (Math.abs(got - want) > 3.5) { wrong++; if (wrongAt.length < 10) wrongAt.push(`${k}: got ${got.toFixed(1)} want ${want.toFixed(1)}`); }
   }
   const expectFrames = Math.round(D * p.fps);
   const checks = {
