@@ -20,6 +20,7 @@ import { runDoctor, formatDoctor } from './doctor.ts';
 import { exposeBundledBins, ensureFfmpeg } from './bin.ts';
 import { resumeExport } from './render/compose.ts';
 import { createDemoProject } from './demo.ts';
+import { tameRepo } from './git.ts';
 import { onScriptFileChanged } from './script.ts';
 import { onDesignFileChanged } from './design.ts';
 import { SAMPLES_DIR, sampleIndexJson } from './samples.ts';
@@ -129,6 +130,8 @@ bus.on('event', (ev: any) => { if (ev.type === 'project') recomputeTiming(); });
 const musicTimers = new Map<string, NodeJS.Timeout>();
 onProjectOpen((store) => {
   syncSkills(store.dir, store.project.name);
+  // no background git maintenance in the project repo (see tameRepo): existing projects get it on open
+  tameRepo(store.dir).catch(() => {});
   loadTasks();
   store.listeners.music = (id) => {
     clearTimeout(musicTimers.get(store.id + id));

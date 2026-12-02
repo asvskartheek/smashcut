@@ -37,6 +37,13 @@ try {
   }
   const st = await api('GET', '/api/state');
   ok('server up, project open', !!st.project, st.dir);
+  // project repos never start background git maintenance (it piled up and ran an 8 GB Mac out of memory)
+  {
+    let gcAuto = '';
+    for (let i = 0; i < 20 && gcAuto !== '0'; i++) { try { gcAuto = execFileSync('git', ['config', '--local', 'gc.auto'], { cwd: st.dir }).toString().trim(); } catch {} if (gcAuto !== '0') await new Promise((r) => setTimeout(r, 250)); }
+    let maint = ''; try { maint = execFileSync('git', ['config', '--local', 'maintenance.auto'], { cwd: st.dir }).toString().trim(); } catch {}
+    ok('project repo: automatic gc / maintenance off', gcAuto === '0' && maint === 'false', `gc.auto=${gcAuto} maintenance.auto=${maint}`);
+  }
 
   // inspiration: every entry of the file is listed; an entry with a take must have its own mini-scene showing it
   const insp = await api('GET', '/api/inspiration');

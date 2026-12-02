@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Item, Project } from '../../../shared/types';
 import { layerFrame, audioGain, type LayerFrame } from '../../../shared/fx';
-import { useStore, time, clipInput, getState, setState, projectBase } from '../store';
+import { useStore, time, clipInput, getState, setState, projectBase, usePlayheadSel } from '../store';
 
 const VISUAL = new Set(['video', 'graphics']);
 const isImage = (f: string) => /\.(png|jpe?g|webp|gif|svg)$/i.test(f);
@@ -312,7 +312,10 @@ function VideoLayer({ item, muted, playing }: { item: Item; muted: boolean; play
     sync(time.get());
     return time.sub(sync);
   }, [item, playing, src, muted]);
-  return <video ref={ref} className="layer" src={src} preload="auto" playsInline style={mediaStyle(item)} />;
+  // buffer the whole file only when the item is on screen or about to be: a chapter cut into several timeline items
+  // used to buffer one full copy per item (4 copies of a long video on an 8 GB Mac); the others load just metadata
+  const soon = usePlayheadSel((t) => t >= item.start - 2 && t < item.start + item.duration);
+  return <video ref={ref} className="layer" src={src} preload={soon ? 'auto' : 'metadata'} playsInline style={mediaStyle(item)} />;
 }
 
 function AudioLayer({ item, src, playing, muted }: { item: Item; src: string; playing: boolean; muted: boolean }) {
