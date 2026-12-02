@@ -8,6 +8,7 @@
 // Run: node scripts/export-stress.mjs [--minutes 3] [--chapters 3] [--workers 2] [--bitrate 20M] [--kill-browser 40]
 //   --layout clip     (default) footage plays inside each chapter clip, a LIVE overlay on top for the whole length
 //   --layout track    footage on the video track, chapter titles + lower thirds (--overlay sparse|full|none)
+//   --shards K        renders K video-only shards, then joins them with the audio (the cloud export flow, locally)
 //   --kill-browser N  SIGKILLs the render browser every N seconds during the export (crash recovery must cope)
 //   --restart-at S    kills the whole editor S seconds into the export, restarts it and lets the export resume
 // Needs the web UI built (npm run build:web). Exit code 0 only if the output passes every check.
@@ -20,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : d; };
 const MIN = Number(arg('--minutes', 3)), CH = Number(arg('--chapters', 3)), WORKERS = arg('--workers', '2');
+const SHARDS = Number(arg('--shards', 0));
 const LAYOUT = arg('--layout', 'clip'), OVERLAY = arg('--overlay', LAYOUT === 'clip' ? 'full' : 'sparse');
 const BITRATE = arg('--bitrate', '20M'), KILL_EVERY = Number(arg('--kill-browser', 0)), RESTART_AT = Number(arg('--restart-at', 0));
 const D = Math.round(MIN * 60);
@@ -30,7 +32,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 19)}]`, ...a);
 
 async function api(method, url, body) {
-  const r = await fetch(BASE + url, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  // retried on network errors: after a long synchronous step (making footage) the server has closed the idle
+  // keep-alive socket and the first request on it fails
+  let r;
+  for (let i = 0; ; i++) {
+    try { r = await fetch(BASE + url, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined }); break; }
+    catch (e) { if (i >= 3) throw e; await sleep(500); }
+  }
   const j = await r.json().catch(() => null);
   if (!r.ok) throw new Error(`${method} ${url}: ${r.status} ${JSON.stringify(j)}`);
   return j;
@@ -150,7 +158,21 @@ try {
   const clipItems = (await api('GET', '/api/project')).items.filter((i) => i.kind === 'clip').length;
   log(`timeline ready: ${D} s, ${p.width}x${p.height}@${p.fps}, ${WORKERS} render workers`);
 
-  const job0 = await api('POST', '/api/export', { format: 'mp4', from: 0, to: D, name: 'stress' });
+  // --shards K: the distributed export of cloud/modal_export.py, run locally — K video-only shard exports on frame
+  // boundaries, then one export that joins them and mixes the audio (checked like any other export below)
+  let shardParts = null;
+  if (SHARDS > 1) {
+    shardParts = [];
+    const fr = Math.round(D * p.fps), per = Math.ceil(fr / SHARDS);
+    for (let a = 0; a < fr; a += per) {
+      let j = await api('POST', '/api/export', { format: 'mp4', from: a / p.fps, to: Math.min(fr, a + per) / p.fps, name: `shard${a}`, videoOnly: true });
+      while (j.status === 'running') { await sleep(1000); j = (await api('GET', '/api/state')).jobs.find((x) => x.id === j.id) || j; }
+      if (j.status !== 'done') throw new Error(`shard at frame ${a}: ${j.error}`);
+      shardParts.push(path.join(projDir, j.output));
+      log(`shard ${shardParts.length}: frames ${a}–${Math.min(fr, a + per)} → ${j.output}`);
+    }
+  }
+  const job0 = await api('POST', '/api/export', { format: 'mp4', from: 0, to: D, name: 'stress', ...(shardParts ? { videoParts: shardParts } : {}) });
   let job = job0, lastLog = 0, lastKill = Date.now(), kills = 0, restarted = false, maxRss = 0;
   const xStart = Date.now();
   const cpu0 = cpuBy();

@@ -163,6 +163,10 @@ export interface ExportOptions {
   motionBlur?: number;
   /** transparent background (prores/webm only): drops the project background colour */
   transparent?: boolean;
+  /** render only the video of [from, to) into one file (no music, no audio mix): a shard of a distributed export */
+  videoOnly?: boolean;
+  /** don't render: join these video files (shards rendered elsewhere, in order) and mix the audio as usual */
+  videoParts?: string[];
 }
 
 const jobs = new Map<string, ExportJob>();
@@ -306,7 +310,13 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
   // 1) music
   progress('music', 0.02);
   const inWin = (it: Item) => it.start < to && it.start + it.duration > from;
-  for (const it of p.items.filter((i) => i.kind === 'music' && inWin(i))) { check(); await renderMusic(it.ref); }
+  if (!o.videoOnly) for (const it of p.items.filter((i) => i.kind === 'music' && inWin(i))) { check(); await renderMusic(it.ref); }
+  // shards rendered elsewhere (cloud/modal_export.py): only files inside this project's .studio, all H.264 mkv
+  const given = o.videoParts?.map((f) => path.resolve(store.dir, f));
+  if (given) {
+    const root = path.join(store.dir, '.studio') + path.sep;
+    if (format !== 'mp4' || !given.length || given.some((f) => !f.startsWith(root) || !fs.existsSync(f))) throw new Error('videoParts: mp4 only, files inside the project\'s .studio folder');
+  }
   check();
 
   // 2) render + encode in segments. Each segment is a short time window: its renderer page mounts only the layers
@@ -508,7 +518,7 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
     } finally { manifests.delete(manifestId); if (page) signal.pages?.delete(page); }
   };
   /** parts of one segment → the segment file (stream copy) */
-  const joinParts = (parts: string[], file: string) => new Promise<void>((resolve, reject) => {
+  const joinParts = (parts: string[], file: string, removeParts = true) => new Promise<void>((resolve, reject) => {
     const list = `${file}.parts.txt`, tmp = file.replace(/\.mkv$/, '.part.mkv');
     fs.writeFileSync(list, parts.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
     const proc = spawn(bin('ffmpeg'), ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', tmp]);
@@ -521,7 +531,7 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
       fs.rmSync(list, { force: true });
       if (code !== 0) return reject(new Error('ffmpeg failed joining parts: ' + err.slice(-2000)));
       fs.renameSync(tmp, file);
-      for (const f of parts) fs.rmSync(f, { force: true });
+      if (removeParts) for (const f of parts) fs.rmSync(f, { force: true });
       resolve();
     });
   });
@@ -537,14 +547,26 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
       try { await renderSegment(i); } catch (e) { failed ??= e as Error; signal.kill?.(); throw e; } finally { active--; }
     }
   };
-  report();
-  const results = await Promise.allSettled(Array.from({ length: Math.min(workers, segs.length) }, (_, w) => worker(w)));
-  if (failed) throw signal.aborted ? new Error('cancelled') : failed;
-  const rej = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
-  if (rej) throw rej.reason;
+  if (!given) {
+    report();
+    const results = await Promise.allSettled(Array.from({ length: Math.min(workers, segs.length) }, (_, w) => worker(w)));
+    if (failed) throw signal.aborted ? new Error('cancelled') : failed;
+    const rej = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
+    if (rej) throw rej.reason;
+  }
   check();
-  const segFiles = segs.map((_, i) => existingSeg(i)!);
-  const mixed = new Set(segFiles.map((f) => /-([a-z0-9]+)\.mkv$/.exec(f)![1])).size > 1;
+  const segFiles = given || segs.map((_, i) => existingSeg(i)!);
+  const mixed = !given && new Set(segFiles.map((f) => /-([a-z0-9]+)\.mkv$/.exec(f)![1])).size > 1;
+  if (o.videoOnly) {
+    // a shard: its segments joined into one video-only file, the audio is mixed where the shards are joined
+    const outDir = store.p('.studio', 'exports');
+    fs.mkdirSync(outDir, { recursive: true });
+    const out = path.join(outDir, `${slug(o.name)}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}-video.mkv`);
+    if (mixed) throw new Error('videoOnly: segments from different encoders');
+    await joinParts(segFiles.slice(), out, false);
+    if (!process.env.STUDIO_KEEP_FRAMES) fs.rmSync(workDir, { recursive: true, force: true });
+    return path.relative(store.dir, out).split(path.sep).join('/');
+  }
 
   // 3) join the segments (stream copy) + audio mix with fades
   progress('encoding', 0.96);
