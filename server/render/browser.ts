@@ -119,6 +119,7 @@ export function getBrowser(): Promise<Browser> {
       const info = await ensureBrowser();
       return chromium.launch({
         executablePath: info.executablePath,
+        timeout: 60_000,
         args: ['--autoplay-policy=no-user-gesture-required', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--font-render-hinting=none',
           // a render browser needs none of the browser services: less memory, no background network or CPU
           '--mute-audio', '--no-first-run', '--disable-extensions', '--disable-background-networking', '--disable-component-update', '--disable-default-apps',
@@ -185,16 +186,17 @@ export async function withPage<T>(viewport: { width: number; height: number }, f
       if ((!broken && !transient) || attempt >= retries) throw e;
       const b = await browserP?.catch(() => null);
       // relaunch only a broken or dead browser — relaunching a live one would kill every other render running on it
-      if (b && (broken || !b.isConnected())) retire(b);
+      // a call that never answered (took over …) means a wedged browser: retire it like a broken one
+      if (b && (broken || /took over/.test(msg) || !b.isConnected())) retire(b);
       await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
     }
   }
 }
 
-/** a browser call that must settle: a SIGKILLed browser has left launch / newContext / close pending forever */
+/** a browser-lifecycle step that must not wait forever (a browser killed mid-call can leave its promise unsettled) */
 function bounded<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
-  let t: NodeJS.Timeout;
-  return Promise.race([p, new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error(`${what} timed out — Target page, context or browser has been closed`)), ms); })]).finally(() => clearTimeout(t));
+  let timer: NodeJS.Timeout;
+  return Promise.race([p, new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error(`Target page, context or browser has been closed (${what} took over ${ms / 1000} s)`)), ms); })]).finally(() => clearTimeout(timer));
 }
 
 async function withPageOnce<T>(viewport: { width: number; height: number }, fn: (page: Page, errors: string[]) => Promise<T>): Promise<T> {
@@ -202,20 +204,21 @@ async function withPageOnce<T>(viewport: { width: number; height: number }, fn: 
   let ctx: Awaited<ReturnType<Browser['newContext']>> | undefined;
   let used: Browser | undefined;
   try {
-    let b = await bounded(getBrowser(), 200_000, 'browser launch');
-    if (useOf(b).retired || !b.isConnected()) { if (liveBrowser === b) { browserP = null; liveBrowser = null; } b = await bounded(getBrowser(), 200_000, 'browser launch'); }
+    let b = await bounded(getBrowser(), 90_000, 'browser launch');
+    if (useOf(b).retired || !b.isConnected()) { if (liveBrowser === b) { browserP = null; liveBrowser = null; } b = await bounded(getBrowser(), 90_000, 'browser launch'); }
     const u = useOf(b);
     u.pages++; u.active++;
     used = b;
     const ctxP = b.newContext({ viewport, deviceScaleFactor: 1 });
-    ctx = await bounded(ctxP, 30_000, 'newContext').catch((e) => { ctxP.then((c) => c.close().catch(() => {}), () => {}); throw e; });
-    const page = await bounded(ctx.newPage(), 30_000, 'newPage');
+    ctx = await bounded(ctxP, 30_000, 'new context').catch((e) => { ctxP.then((c) => c.close().catch(() => {})).catch(() => {}); throw e; });
+    const page = await bounded(ctx.newPage(), 30_000, 'new page');
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(e.message));
     page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
     return await fn(page, errors);
   } finally {
-    if (ctx) await bounded(ctx.close(), 15_000, 'context close').catch(() => {});
+    // the page slot is released even if closing a context of a killed browser never settles
+    await bounded(ctx?.close() ?? Promise.resolve(), 10_000, 'context close').catch(() => {});
     if (used) {
       const u = useOf(used);
       u.active--;
@@ -226,6 +229,27 @@ async function withPageOnce<T>(viewport: { width: number; height: number }, fn: 
 }
 
 export async function closeBrowser() { if (browserP) (await browserP.catch(() => null))?.close().catch(() => {}); }
+
+/** memory left under this process's cgroup limit (v2 memory.max, or v1 memory.limit_in_bytes), MB; null if unlimited */
+function cgroupHeadroomMB(): number | null {
+  try {
+    const lines = fs.readFileSync('/proc/self/cgroup', 'utf8').split('\n');
+    const v1 = lines.find((l) => /^\d+:memory:/.test(l))?.split(':')[2];
+    const v2 = lines.find((l) => l.startsWith('0::'))?.slice(3);
+    const read = (f: string) => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return null; } };
+    let limit: string | null = null, usage: string | null = null, inactive = 0;
+    if (v1 != null) {
+      limit = read(`/sys/fs/cgroup/memory${v1}/memory.limit_in_bytes`); usage = read(`/sys/fs/cgroup/memory${v1}/memory.usage_in_bytes`);
+      inactive = Number(/total_inactive_file (\d+)/.exec(read(`/sys/fs/cgroup/memory${v1}/memory.stat`) || '')?.[1] || 0);
+    }
+    if ((!limit || !usage) && v2 != null) {
+      limit = read(`/sys/fs/cgroup${v2}/memory.max`); usage = read(`/sys/fs/cgroup${v2}/memory.current`);
+      inactive = Number(/inactive_file (\d+)/.exec(read(`/sys/fs/cgroup${v2}/memory.stat`) || '')?.[1] || 0);
+    }
+    if (!limit || !usage || limit === 'max' || Number(limit) > 2 ** 60) return null;
+    return (Number(limit) - Number(usage) + inactive) / 2 ** 20;
+  } catch { return null; }
+}
 
 /**
  * Memory the OS can hand out right now, in MB (Linux: MemAvailable; macOS: free + inactive + speculative + purgeable
@@ -239,6 +263,9 @@ export function availableMemoryMB(): number {
     if (process.platform === 'linux') {
       const m = /MemAvailable:\s+(\d+) kB/.exec(fs.readFileSync('/proc/meminfo', 'utf8'));
       if (m) mb = Number(m[1]) / 1024;
+      // in a container (Docker, a cloud worker) the cgroup's limit is what counts, not the host's free memory
+      const cg = cgroupHeadroomMB();
+      if (cg != null) mb = Math.min(mb, cg);
     } else if (process.platform === 'darwin') {
       const out = execFileSync('vm_stat', { timeout: 1000 }).toString();
       const page = Number(/page size of (\d+) bytes/.exec(out)?.[1] || 16384);

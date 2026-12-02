@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { bin } from '../bin.ts';
+import { probeFootage } from './fastpath.ts';
 
 /**
  * Footage frames for export, decoded by ffmpeg instead of the render browser.
@@ -17,6 +18,8 @@ interface Key { file: string; w: number; h: number }
 interface Frame { t: number; jpg: Buffer }
 interface Session extends Key {
   key: string;
+  /** the page (renderer) that opened the session: another page only takes it over once it sat idle */
+  owner: string;
   /** where ffmpeg was started (-ss); decoded frames carry their own times */
   t0: number;
   /** frame on screen for the last request (the newest frame with time <= that request) */
@@ -48,16 +51,19 @@ const sessions = new Set<Session>();
 
 const SOI = Buffer.from([0xff, 0xd8]), EOI = Buffer.from([0xff, 0xd9]);
 const keyOf = (k: Key) => `${k.file}|${k.w}x${k.h}`;
+const jpegMatrix = (file: string) => `in_color_matrix=${probeFootage(file)?.matrix || 'auto'}:out_color_matrix=bt601:out_range=full`;
 
-function spawnSession(k: Key, t: number): Session {
+function spawnSession(k: Key, t: number, owner: string): Session {
   const t0 = Math.max(0, t - PRE_ROLL_S);
   // no fps filter: frames come at the file's own times (showinfo reports each one), and a request picks the frame a
   // <video> would show — the newest one at or before t. (An fps= grid anchored at an arbitrary start rounded near
   // ties and now and then gave the neighbouring frame.)
-  const vf = `scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic:out_range=full,format=yuvj420p,showinfo`;
+  // JPEG is BT.601 full range to the browser: convert from the source's own matrix (a plain range change showed HD
+  // footage with BT.709 colours read as BT.601 — reds and greens shifted against the editor's preview)
+  const vf = `scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic:${jpegMatrix(k.file)},format=yuvj420p,showinfo`;
   const proc = spawn(bin('ffmpeg'), ['-hide_banner', '-nostats', '-loglevel', 'info', '-nostdin', '-threads', '2', '-ss', t0.toFixed(6), '-i', k.file, '-an', '-sn', '-dn',
     '-filter_threads', '1', '-vf', vf, '-fps_mode', 'passthrough', '-f', 'image2pipe', '-c:v', 'mjpeg', '-threads', '1', '-q:v', '2', '-strict', 'unofficial', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  const s: Session = { ...k, key: keyOf(k), t0, cur: null, frames: [], times: [], jpgs: [], proc, buf: Buffer.alloc(0), errBuf: '', ended: false, waiter: null, lastUsed: Date.now(), chain: Promise.resolve() };
+  const s: Session = { ...k, key: keyOf(k), owner, t0, cur: null, frames: [], times: [], jpgs: [], proc, buf: Buffer.alloc(0), errBuf: '', ended: false, waiter: null, lastUsed: Date.now(), chain: Promise.resolve() };
   const wake = () => { const w = s.waiter; s.waiter = null; w?.(); };
   const pair = () => {
     while (s.times.length && s.jpgs.length) s.frames.push({ t: s.t0 + s.times.shift()!, jpg: s.jpgs.shift()! });
@@ -119,7 +125,8 @@ function canServe(s: Session, t: number) {
 }
 
 /** frame of `file` a <video> would show at source time t, as a JPEG no larger than w×h (aspect kept) */
-export function videoFrameAt(file: string, t: number, o: { w: number; h: number; rate?: number }): Promise<Buffer> {
+export function videoFrameAt(file: string, t: number, o: { w: number; h: number; rate?: number; owner?: string }): Promise<Buffer> {
+  const owner = o.owner || '';
   const k: Key = { file, w: Math.max(2, Math.round(o.w)), h: Math.max(2, Math.round(o.h)) };
   const key = keyOf(k);
   t = Math.max(0, t);
@@ -127,14 +134,18 @@ export function videoFrameAt(file: string, t: number, o: { w: number; h: number;
   let best: Session | null = null, bestGap = Infinity;
   for (const s of sessions) {
     if (s.key !== key || !canServe(s, t)) continue;
+    // a session another page is still reading from is not taken over (it would be read past that page's position
+    // and the page would have to start a fresh decoder from the keyframe)
+    if (owner && s.owner && s.owner !== owner && Date.now() - s.lastUsed < 1500) continue;
     const gap = t - (s.cur ? s.cur.t : s.t0);
     if (gap < bestGap) { best = s; bestGap = gap; }
   }
   const s = best || (() => {
     if (sessions.size >= MAX_SESSIONS) close([...sessions].sort((a, b) => a.lastUsed - b.lastUsed)[0]);
-    return spawnSession(k, t);
+    return spawnSession(k, t, owner);
   })();
   s.lastUsed = Date.now();
+  if (owner) s.owner = owner;
   // requests on one session run in order (two pages could ask for neighbouring frames at once)
   const run = s.chain.then(async () => {
     if (!canServe(s, t)) throw new Error('stale session');
@@ -164,7 +175,7 @@ async function lastFrameOf(k: Key): Promise<Buffer | null> {
   const key = keyOf(k);
   if (tails.has(key)) return tails.get(key)!;
   const out = await new Promise<Buffer | null>((resolve) => {
-    const p = spawn(bin('ffmpeg'), ['-v', 'error', '-nostdin', '-sseof', '-1', '-i', k.file, '-an', '-vf', `scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range=full,format=yuvj420p`,
+    const p = spawn(bin('ffmpeg'), ['-v', 'error', '-nostdin', '-sseof', '-1', '-i', k.file, '-an', '-vf', `scale=${k.w}:${k.h}:force_original_aspect_ratio=decrease:force_divisible_by=2:${jpegMatrix(k.file)},format=yuvj420p`,
       '-q:v', '2', '-strict', 'unofficial', '-f', 'image2pipe', '-c:v', 'mjpeg', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] });
     const chunks: Buffer[] = [];
     p.stdout.on('data', (d) => chunks.push(d));

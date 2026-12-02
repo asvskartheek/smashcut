@@ -49,7 +49,9 @@ const DEFAULT_SETTINGS: Settings = {
   parallelTasks: MEM_GB <= 9 ? 2 : 3,
   subagents: true,
   maxSubagents: MEM_GB <= 9 ? 2 : 3,
-  renderWorkers: Math.max(1, Math.min(6, os.cpus().length - 2, Math.floor(MEM_GB / 4))),
+  // export pages: ~0.6–0.8 GB each with their encoder (measured with scripts/export-stress.mjs), one core each plus the
+  // encoders' share; 8 GB / 8 cores (M2 Air) → 3, 16 GB → 6. An export holds extra pages back while free memory is low.
+  renderWorkers: Math.max(1, Math.min(6, os.cpus().length - 1, Math.floor((MEM_GB - 2) / 2))),
   transcribeModel: 'Xenova/whisper-base',
 };
 // settings are read on hot paths (every render page, every agent step): parse the file only when it changed

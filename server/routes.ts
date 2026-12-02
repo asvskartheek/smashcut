@@ -914,7 +914,7 @@ export async function registerRoutes(app: FastifyInstance) {
 
   // ---------- renderer manifests (headless Player) ----------
   // export: a frame of footage that a clip plays in a <video>, decoded by ffmpeg (src = the video's URL path, /p/<project>/…)
-  app.get<{ Querystring: { src: string; t: string; w?: string; h?: string; r?: string } }>('/api/render/vframe', async (req, reply) => {
+  app.get<{ Querystring: { src: string; t: string; w?: string; h?: string; r?: string; c?: string } }>('/api/render/vframe', async (req, reply) => {
     const q = req.query;
     let srcPath = String(q.src || '');
     try { srcPath = decodeURIComponent(srcPath); } catch {}
@@ -923,7 +923,7 @@ export async function registerRoutes(app: FastifyInstance) {
     if (!m || !store || m[2].split('/').includes('..')) throw Object.assign(new Error('unsupported video source'), { statusCode: 404 });
     const file = path.join(store.dir, m[2]);
     if (!isReadableFile(file)) throw Object.assign(new Error('video not found'), { statusCode: 404 });
-    const jpg = await videoFrameAt(file, Number(q.t) || 0, { w: Number(q.w) || 1920, h: Number(q.h) || 1080, rate: Number(q.r) || 30 });
+    const jpg = await videoFrameAt(file, Number(q.t) || 0, { w: Number(q.w) || 1920, h: Number(q.h) || 1080, rate: Number(q.r) || 30, owner: String(q.c || '').slice(0, 64) });
     return reply.header('cache-control', 'no-store').type('image/jpeg').send(jpg);
   });
   app.get<{ Params: { id: string } }>('/api/render/manifest/:id', async (req) => {
