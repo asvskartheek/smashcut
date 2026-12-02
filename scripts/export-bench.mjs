@@ -2,7 +2,8 @@
 // Export benchmark: boots the editor in a temp sandbox, lays gallery clips end to end, exports the timeline and
 // reports wall time per stage plus CPU and peak resident memory of the whole process tree
 // (server + render browser and its renderer/GPU processes + ffmpeg), sampled every 200 ms.
-// Run: node scripts/export-bench.mjs [--clips 4] [--seconds 3] [--workers 2] [--format mp4] [--json out.json]
+// Run: node scripts/export-bench.mjs [--clips 4] [--seconds 3] [--workers 2] [--format mp4|prores|webm|gif] [--blur 4] [--alpha] [--video] [--json out.json]
+//   --video puts a generated 1080p footage clip (with audio) under the graphics for the whole export
 //   --workers pins settings.renderWorkers (2 = what an 8 GB laptop gets by default)
 // Needs the web UI built (npm run build:web).
 import { spawn, execFileSync } from 'node:child_process';
@@ -71,12 +72,20 @@ try {
   for (let i = 0; i < 120; i++) { try { if ((await (await fetch(BASE + '/api/state')).json()).project) break; } catch {} await sleep(500); }
   const g = (await api('GET', '/api/gallery')).filter((x) => x.kind === 'clip' && x.origin === 'builtin');
   for (let i = 0; i < CLIPS; i++) await api('POST', '/api/gallery/use', { origin: 'builtin', kind: 'clip', id: g[i % g.length].id, place: { start: i * SECS, duration: SECS } });
+  if (process.argv.includes('--video')) {
+    const f = path.join(tmp, 'footage.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `testsrc2=s=1920x1080:r=30:d=${CLIPS * SECS}`, '-f', 'lavfi', '-i', `sine=f=440:d=${CLIPS * SECS}`, '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', f]);
+    const fd = new FormData();
+    fd.append('file', new Blob([fs.readFileSync(f)], { type: 'video/mp4' }), 'footage.mp4');
+    const [info] = await (await fetch(BASE + '/api/media/upload', { method: 'POST', body: fd })).json();
+    await api('POST', '/api/items', { kind: 'media', ref: info.file, start: 0, duration: CLIPS * SECS });
+  }
   const p = await api('GET', '/api/project');
   const timer = setInterval(() => { try { sample(server.pid); } catch {} }, 200);
   sample(server.pid);
   const cpu0 = totalCpu();
   const t0 = Date.now();
-  const job0 = await api('POST', '/api/export', { format: FORMAT, from: 0, to: CLIPS * SECS });
+  const job0 = await api('POST', '/api/export', { format: FORMAT, from: 0, to: CLIPS * SECS, motionBlur: Number(arg('--blur', 1)), transparent: process.argv.includes('--alpha') });
   const stages = {}; let last = null, lastAt = t0, job = job0;
   const etaLog = [];
   while (true) {
@@ -91,11 +100,24 @@ try {
   clearInterval(timer);
   sample(server.pid);
   const wall = (Date.now() - t0) / 1000;
+  // what came out: duration, frames, pixel format, audio; with --alpha the share of transparent pixels in frame 1
+  let output;
+  if (job.output) {
+    const f = path.join((await api('GET', '/api/state')).dir, job.output);
+    const pr = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-count_frames', '-show_entries', 'stream=codec_type,codec_name,pix_fmt,nb_read_frames:format=duration', '-of', 'json', f]).toString());
+    output = { file: path.basename(f), duration: +Number(pr.format.duration).toFixed(2), streams: pr.streams.map((x) => [x.codec_type, x.codec_name, x.pix_fmt, x.nb_read_frames].filter(Boolean).join(' ')) };
+    if (process.argv.includes('--alpha')) {
+      // share of transparent pixels in the first frame, decoded as the receiving editor would (libvpx keeps VP9 alpha)
+      const raw = execFileSync('ffmpeg', ['-v', 'error', ...(FORMAT === 'webm' ? ['-c:v', 'libvpx-vp9'] : []), '-i', f, '-frames:v', '1', '-pix_fmt', 'rgba', '-f', 'rawvideo', '-'], { maxBuffer: 64 << 20 });
+      let clear = 0; for (let i = 3; i < raw.length; i += 4) if (raw[i] < 250) clear++;
+      output.transparentShare = +(clear / (raw.length / 4)).toFixed(3);
+    }
+  }
   const frames = Math.round(CLIPS * SECS * p.fps);
   // how good was the ETA? (predicted finish vs actual, at 25 / 50 / 75 % of the wall time)
   const etaCheck = [0.25, 0.5, 0.75].map((f) => { const e = etaLog.find((x) => x.at >= f * wall * 1000); return e ? { at: `${Math.round(f * 100)}%`, predictedTotalS: +((e.at + e.eta) / 1000).toFixed(1) } : null; }).filter(Boolean);
   result = {
-    status: job.status, error: job.error, format: FORMAT, size: `${p.width}x${p.height}@${p.fps}`, frames, renderWorkers: Number(WORKERS), cpus: os.cpus().length,
+    status: job.status, error: job.error, output, format: FORMAT, size: `${p.width}x${p.height}@${p.fps}`, frames, renderWorkers: Number(WORKERS), cpus: os.cpus().length,
     wallSeconds: +wall.toFixed(1), framesPerSecond: +(frames / wall).toFixed(1),
     stagesSeconds: Object.fromEntries(Object.entries(stages).map(([k, v]) => [k, +(v / 1000).toFixed(1)])),
     cpuSeconds: +(totalCpu() - cpu0).toFixed(1),

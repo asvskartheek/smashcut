@@ -89,7 +89,7 @@ async function withRenderer<T>(manifestId: string, size: { width: number; height
     const cdp = await page.context().newCDPSession(page);
     await cdp.send('Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } });
     const grab = async (fmt: 'png' | 'jpeg') => Buffer.from((await cdp.send('Page.captureScreenshot', { format: fmt, quality: fmt === 'jpeg' ? 95 : undefined, optimizeForSpeed: true, fromSurface: true, captureBeyondViewport: false })).data, 'base64');
-    const seek = (t: number) => page.evaluate(([t, r]) => (window as any).__render.seek(t, r), [t, Number(process.env.STUDIO_SETTLE_RAFS ?? 2)] as const);
+    const seek = (t: number) => page.evaluate((t) => (window as any).__render.seek(t), t);
     return fn(seek, grab, errors);
   });
 }
@@ -226,7 +226,7 @@ export function startExport(opts: ExportOptions = {}): ExportJob {
 /**
  * Finish-time estimate from progress samples: the rate over the last ~20 s (so it follows the render slowing down
  * on heavy scenes or speeding up past them), blended with the rate since the first frame for stability.
- * Nothing until 3 s of frames or 2 % progress have been seen — the first frames include page boot.
+ * Nothing until 5 s of frames and 5 % progress have been seen — the first frames include page boot.
  */
 function etaTracker() {
   const samples: { t: number; p: number }[] = [];
@@ -237,7 +237,7 @@ function etaTracker() {
     first ??= { t: now, p: prog };
     samples.push({ t: now, p: prog });
     while (samples.length > 2 && now - samples[0].t > 20_000) samples.shift();
-    if (now - first.t < 3000 || prog - first.p < 0.02) return undefined;
+    if (now - first.t < 5000 || prog - first.p < 0.05) return undefined;
     const rate = (a: { t: number; p: number }) => (prog - a.p) / Math.max(1, now - a.t);
     const r = 0.6 * rate(samples[0]) + 0.4 * rate(first);
     return r > 0 ? Math.round(now + (1 - prog) / r) : undefined;
@@ -297,15 +297,16 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
   const segFile = (i: number) => path.join(workDir, `seg-${String(i).padStart(5, '0')}.mkv`);
 
   let v = 'format=rgba';
-  if (N > 1) v += `${alphaOut ? ',premultiply=inplace=1' : ''},tmix=frames=${N},select='eq(mod(n\\,${N})\\,${N - 1})'${alphaOut ? ',unpremultiply=inplace=1' : ''},setpts=PTS-STARTPTS,fps=${fps}`;
+  if (N > 1) v += `${alphaOut ? ',premultiply=inplace=1' : ''},tmix=frames=${N},select='eq(mod(n\\,${N})\\,${N - 1})'${alphaOut ? ',unpremultiply=inplace=1' : ''},setpts=N/(${fps}*TB)`; // retime the kept frames (an fps= filter here dropped the last one)
   const outW = Math.round((p.width * scale) / 2) * 2, outH = Math.round((p.height * scale) / 2) * 2;
   if (scale !== 1) v += `,scale=${outW}:${outH}:flags=lanczos`;
   const tags709 = ',setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv';
   const tags = ['-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv'];
-  // encoders share the CPU with the renderer pages: a few threads each (x264's default of 1.5× cores also costs ~100 MB per thread)
+  // encoders share the CPU with the renderer pages and only need to keep up with one page (~3–10 fps): x264 runs
+  // single-threaded with a short lookahead (~235 MB instead of ~550 MB at 1080p, still ~35 fps); others get a few threads
   const threads = String(Math.max(1, Math.floor(os.cpus().length / workers)));
   let segVf: string, segCodec: string[];
-  if (format === 'mp4') { segVf = `${v},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p${tags709}`; segCodec = ['-c:v', 'libx264', '-preset', o.quality === 'small' ? 'medium' : 'slow', '-crf', String(QUALITY[o.quality || 'standard']), '-profile:v', 'high', '-threads', threads, '-x264-params', 'rc-lookahead=20', ...tags]; }
+  if (format === 'mp4') { segVf = `${v},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p${tags709}`; segCodec = ['-c:v', 'libx264', '-preset', o.quality === 'small' ? 'medium' : 'slow', '-crf', String(QUALITY[o.quality || 'standard']), '-profile:v', 'high', '-threads', '1', '-x264-params', 'rc-lookahead=10', ...tags]; }
   else if (format === 'prores') { segVf = `${v},scale=out_color_matrix=bt709:out_range=tv,format=${alphaOut ? 'yuva444p10le' : 'yuv422p10le'}${tags709}`; segCodec = ['-c:v', 'prores_ks', '-profile:v', alphaOut ? '4444' : '3', '-vendor', 'apl0', ...(alphaOut ? ['-alpha_bits', '16'] : []), '-threads', threads, ...tags]; }
   else if (format === 'webm') { segVf = `${v},scale=out_color_matrix=bt709:out_range=tv,format=${alphaOut ? 'yuva420p' : 'yuv420p'}${tags709}`; segCodec = ['-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', String(o.quality === 'small' ? 38 : o.quality === 'high' ? 24 : 30), '-row-mt', '1', '-deadline', 'good', '-cpu-used', '2', '-threads', threads, ...(alphaOut ? ['-auto-alt-ref', '0'] : []), ...tags]; }
   else { segVf = v; segCodec = ['-c:v', 'ffv1', '-threads', threads]; } // gif: lossless segments, the palette is built over the whole clip at the end
@@ -314,7 +315,7 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
   signal.kill = () => { for (const e of encoders) e.kill('SIGKILL'); };
   const startEncoder = (file: string) => {
     const part = file.replace(/\.mkv$/, '.part.mkv');
-    const proc = spawn(bin('ffmpeg'), ['-y', '-v', 'error', '-threads', '1', '-filter_threads', '1', '-f', 'image2pipe', '-framerate', String(fps * N), '-c:v', pngIn ? 'png' : 'mjpeg', '-i', 'pipe:0', '-vf', segVf, ...segCodec, '-an', part]);
+    const proc = spawn(bin('ffmpeg'), ['-y', '-v', 'error', '-threads', '1', '-filter_threads', '1', '-f', 'image2pipe', '-framerate', String(fps * N), '-c:v', pngIn ? 'png' : 'mjpeg', '-i', 'pipe:0', '-vf', segVf, ...segCodec, '-r', String(fps), '-an', part]);
     encoders.add(proc);
     let err = '';
     proc.stderr.on('data', (d) => (err += d));

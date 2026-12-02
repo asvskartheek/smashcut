@@ -8,7 +8,7 @@ import { setState, time } from './store';
 
 interface Manifest { project: Project; frames: RenderFrames; transparent?: boolean; clips: ClipInfo[]; music: MusicInfo[]; media: MediaInfo[] }
 
-declare global { interface Window { __render: { ready: Promise<void>; seek: (t: number, rafs?: number) => Promise<void>; errors: string[] } } }
+declare global { interface Window { __render: { ready: Promise<void>; seek: (t: number) => Promise<void>; errors: string[] } } }
 
 const errors: string[] = [];
 window.addEventListener('error', (e) => errors.push(e.message));
@@ -33,12 +33,12 @@ const ready = boot();
 window.__render = {
   ready,
   errors,
-  async seek(t: number, rafs = 2) {
+  async seek(t: number) {
     await ready;
     renderSync.waits = [];
     time.set(t);
     await Promise.all(renderSync.waits);
     // two frames so the compositor has painted every layer (iframes included)
-    for (let i = 0; i < rafs; i++) await new Promise((r) => requestAnimationFrame(r));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   },
 };
