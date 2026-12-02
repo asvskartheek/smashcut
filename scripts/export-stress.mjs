@@ -119,7 +119,7 @@ try {
     fs.writeFileSync(path.join(projDir, 'clips', id, 'style.css'), css);
   };
   const live = () => clip('overlay', D, `studio.clip({ duration: ${D}, setup(root, p, { tl }) { root.innerHTML = '<div class="t">LIVE</div>'; tl.to(root.querySelector('.t'), { x: 1500, duration: ${D}, ease: 'none' }, 0); } });\n`, `.t{position:absolute;bottom:40px;left:40px;font:700 40px Inter;color:#ff2d55}`)
-    .then(() => api('POST', '/api/items', { kind: 'clip', ref: 'overlay', start: 0, duration: D }));
+    .then(() => api('POST', '/api/items', { kind: 'clip', ref: 'overlay', start: 0, duration: D, track: 'g2' })); // top track (tracks are listed top first)
   if (LAYOUT === 'clip') {
     // one chapter clip per chapter: a full-frame <video> of that chapter's footage + a title on top
     for (let c = 0; c < CH; c++) {
@@ -131,7 +131,7 @@ try {
     tl.from(root.querySelector('.title'), { opacity: 0, y: 40, duration: 1 }, 0.5);
   },
 });\n`, `.fill{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.title{position:absolute;left:80px;bottom:80px;font:700 96px Inter,sans-serif;color:#fff;text-shadow:0 4px 20px #000}`);
-      await api('POST', '/api/items', { kind: 'clip', ref: id, start: c * chapterLen, duration: chapterLen });
+      await api('POST', '/api/items', { kind: 'clip', ref: id, start: c * chapterLen, duration: chapterLen, track: 'g1' }); // under the overlay
     }
     // a "LIVE" overlay over everything for the whole length
     if (OVERLAY !== 'none') await live();

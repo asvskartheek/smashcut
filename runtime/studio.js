@@ -458,16 +458,7 @@
   async function showServerFrame(v, target) {
     const src = serverSrc(v);
     if (!src) { v.__studioFrames = false; return seekVideos.fallback(v, target); }
-    if (!v.__studioSrc) {
-      v.__studioSrc = src;
-      const meta = { duration: v.duration, videoWidth: v.videoWidth, videoHeight: v.videoHeight };
-      v.pause();
-      v.preload = 'none';
-      v.removeAttribute('src');
-      for (const so of v.querySelectorAll('source')) so.remove();
-      try { v.load(); } catch (e) {}
-      for (const k of Object.keys(meta)) if (meta[k]) { try { Object.defineProperty(v, k, { configurable: true, get: () => meta[k] }); } catch (e) {} }
-    }
+    detachVideo(v, src);
     const dur = v.duration;
     if (v.loop && dur > 0 && isFinite(dur)) target = target % dur;
     if (v.__studioT === target && v.__studioFrame) return;
@@ -499,6 +490,98 @@
     if (prev) nativeTimeout(() => URL.revokeObjectURL(prev), 1000);
     try { v.dispatchEvent(new Event('seeked')); } catch (e) {}
   }
+  /** unload the element's own media (no decoder, no buffer); size and duration stay readable */
+  function detachVideo(v, src) {
+    if (v.__studioSrc) return;
+    v.__studioSrc = src;
+    const meta = { duration: v.duration, videoWidth: v.videoWidth, videoHeight: v.videoHeight };
+    v.pause();
+    v.preload = 'none';
+    v.removeAttribute('src');
+    for (const so of v.querySelectorAll('source')) so.remove();
+    try { v.load(); } catch (e) {}
+    for (const k of Object.keys(meta)) if (meta[k]) { try { Object.defineProperty(v, k, { configurable: true, get: () => meta[k] }); } catch (e) {} }
+  }
+
+  // ---- export "hole": footage the editor composites under this page instead of the page drawing it ----
+  // When the clip is nothing but a full-frame, plainly styled <video> with graphics above it, the export does not need
+  // the page to draw the footage: the video is hidden (no frame fetched), the page is captured with alpha and the
+  // editor's ffmpeg decodes the footage underneath. Everything that paints below the video is invisible in the normal
+  // composite (the video is opaque and covers the frame), so it is hidden too. Any doubt → the normal path.
+  const HOLE_CSS = '.__studio-hole-v{visibility:hidden!important}.__studio-hole-below{opacity:0!important}' +
+    '.__studio-hole-anc{background:transparent!important;box-shadow:none!important;border-color:transparent!important;outline:none!important}';
+  let holeStyle = null, holeOn = false;
+  function clearHole() {
+    if (!holeOn) return;
+    holeOn = false;
+    for (const c of ['__studio-hole-v', '__studio-hole-below', '__studio-hole-anc']) for (const el of [...document.getElementsByClassName(c)]) el.classList.remove(c);
+  }
+  const plainStyle = (cs) => cs.opacity === '1' && cs.filter === 'none' && cs.transform === 'none' && cs.clipPath === 'none' &&
+    (cs.maskImage || cs.webkitMaskImage || 'none') === 'none' && cs.mixBlendMode === 'normal' && (cs.backdropFilter || 'none') === 'none';
+  const hasPseudo = (el) => ['::before', '::after'].some((ps) => { const c = getComputedStyle(el, ps).content; return c && c !== 'none' && c !== 'normal'; });
+  let holeWhy = 0;
+  const no = (k) => { holeWhy = k; return null; };
+  function holeAt(t) {
+    clearHole();
+    if (document.querySelector('canvas')) return no(1); // a canvas may draw the video's frames (v.__studioFrame)
+    const shown = [...document.querySelectorAll('video')].filter((v) => v.getClientRects().length);
+    if (shown.length !== 1) return no('2:' + shown.length + '/' + document.querySelectorAll('video').length);
+    const v = shown[0];
+    if (v.__studioFrames === false) return no(3);
+    const src = serverSrc(v);
+    const vw = v.videoWidth, vh = v.videoHeight, dur = v.duration;
+    if (!src || !vw || !vh) return no(4);
+    const W = innerWidth, H = innerHeight, r = v.getBoundingClientRect();
+    if (Math.abs(r.left) > 0.5 || Math.abs(r.top) > 0.5 || Math.abs(r.width - W) > 0.5 || Math.abs(r.height - H) > 0.5) return no(5);
+    const cs = getComputedStyle(v);
+    if (!plainStyle(cs) || cs.visibility !== 'visible') return no(6);
+    for (const k of ['Top', 'Right', 'Bottom', 'Left']) if (parseFloat(cs['padding' + k]) || parseFloat(cs['border' + k + 'Width'])) return no(7);
+    if (['TopLeft', 'TopRight', 'BottomLeft', 'BottomRight'].some((k) => parseFloat(cs['border' + k + 'Radius']))) return no(8);
+    const pos = cs.objectPosition.split(' ');
+    if (!pos.every((x) => x === '50%')) return no(9);
+    const sameAspect = Math.abs(vw / vh - W / H) < 0.005 * (W / H);
+    const fit = cs.objectFit === 'cover' ? 'cover' : (cs.objectFit === 'fill' || cs.objectFit === 'contain') && sameAspect ? 'fill' : null;
+    if (!fit) return no(10);
+    const chain = [];
+    for (let a = v.parentElement; a; a = a.parentElement) {
+      if (!plainStyle(getComputedStyle(a)) || hasPseudo(a)) return no(11);
+      for (const n of a.childNodes) if (n.nodeType === 3 && n.textContent.trim()) return no(12);
+      chain.push(a);
+    }
+    // where the video plays in the source (as seekVideos computes it); past its end the normal path holds the last frame
+    const start = Number(v.dataset.start || 0), rate = Number(v.dataset.rate || 1);
+    let target = Math.max(0, (t - start) * rate);
+    if (v.loop && dur > 0 && isFinite(dur)) target = target % dur;
+    if (!(dur > 0) || target > dur - 2 / studio.fps) return no(13);
+    // everything else: above the video (stays, captured with alpha) or below it (invisible anyway → hidden)
+    if (!holeStyle) { holeStyle = document.createElement('style'); document.head.appendChild(holeStyle); }
+    holeStyle.textContent = HOLE_CSS + '*{pointer-events:auto!important}';
+    const anc = new Set(chain), below = new Set();
+    let ok = true;
+    try {
+      for (const el of document.body.querySelectorAll('*')) {
+        if (el === v || anc.has(el) || el.closest('svg defs, template, script, style')) continue;
+        const rects = [...el.getClientRects()].filter((q) => q.width > 0 && q.height > 0 && q.right > 0 && q.bottom > 0 && q.left < W && q.top < H);
+        if (!rects.length) continue;
+        const q = rects[0];
+        const x = Math.min(W - 1, Math.max(0, (Math.max(0, q.left) + Math.min(W, q.right)) / 2)), y = Math.min(H - 1, Math.max(0, (Math.max(0, q.top) + Math.min(H, q.bottom)) / 2));
+        const stack = document.elementsFromPoint(x, y);
+        const iv = stack.indexOf(v), ie = stack.indexOf(el);
+        if (ie < 0) { if (getComputedStyle(el).visibility === 'hidden') continue; ok = false; break; } // clipped where we looked: unsure
+        if (iv >= 0 && ie > iv) below.add(el);
+      }
+      // a hidden element hides its whole subtree: it must not contain anything that paints above the video
+      if (ok) for (const el of below) for (const d of el.querySelectorAll('*')) if (!below.has(d) && d.getClientRects().length) { ok = false; break; }
+    } finally { holeStyle.textContent = HOLE_CSS; }
+    if (!ok) return no(14);
+    detachVideo(v, src);
+    v.classList.add('__studio-hole-v');
+    for (const el of below) el.classList.add('__studio-hole-below');
+    for (const a of chain) a.classList.add('__studio-hole-anc');
+    holeOn = true;
+    return { src, t: target, fit, w: vw, h: vh };
+  }
+
   seekVideos.fallback = (v, target) => new Promise((r) => {
     if (Math.abs(v.currentTime - target) < 0.001 && v.readyState >= 2) return r();
     const done = () => r();
@@ -550,7 +633,14 @@
       lastT = m.t;
       if (isReady) applyTime(m.t);
       // render mode: confirm once this time is fully applied (incl. <video> seeks inside the clip)
-      if (m.ack != null) { if (isReady) await seekVideos(m.t, true); post({ type: 'seeked', ack: m.ack }); }
+      if (m.ack != null) {
+        let hole = null;
+        if (isReady) {
+          try { hole = m.hole ? holeAt(m.t) : null; } catch (err) { hole = null; }
+          if (!hole) { clearHole(); await seekVideos(m.t, true); }
+        }
+        post({ type: 'seeked', ack: m.ack, hole, holeWhy: hole ? 0 : m.hole ? holeWhy : -1 });
+      }
     }
     if (m.type === 'input') {
       input = { ...input, ...m.input };

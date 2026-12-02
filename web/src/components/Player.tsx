@@ -12,7 +12,12 @@ const isImage = (f: string) => /\.(png|jpe?g|webp|gif|svg)$/i.test(f);
  * current time is fully painted (clip iframes ack their seek, images decode).
  */
 export interface RenderFrames { [itemId: string]: { src: string; fps: number; w: number; h: number } }
-export const renderSync = { enabled: false, waits: [] as Promise<unknown>[] };
+export interface HoleInfo { item: string; src: string; t: number; fit: 'cover' | 'fill'; w: number; h: number }
+/**
+ * allowHole: the export may take this frame's footage from its own decoder (see runtime/studio.js holeAt): the bottom
+ * clip hides its full-frame video and reports it in `holes` instead of fetching the frame.
+ */
+export const renderSync = { enabled: false, waits: [] as Promise<unknown>[], allowHole: false, holes: [] as HoleInfo[], why: [] as number[] };
 /** this renderer page's id for the editor's footage decoder sessions (each page reads its own sequential stream) */
 const frameClient = (() => { const a = new Uint32Array(2); crypto.getRandomValues(a); return a[0].toString(36) + a[1].toString(36); })();
 
@@ -220,8 +225,25 @@ function ClipLayer({ item, version, project, renderMode }: { item: Item; version
 }
 
 let ackSeq = 0;
-const acks = new Map<number, () => void>();
-window.addEventListener('message', (e) => { if (e.data?.__studio && e.data.type === 'seeked') { acks.get(e.data.ack)?.(); acks.delete(e.data.ack); } });
+const acks = new Map<number, (hole: Omit<HoleInfo, 'item'> | null) => void>();
+window.addEventListener('message', (e) => { if (e.data?.__studio && e.data.type === 'seeked') { if (e.data.holeWhy) renderSync.why.push(e.data.holeWhy); acks.get(e.data.ack)?.(e.data.hole || null); acks.delete(e.data.ack); } });
+
+/** the clip is the bottom visible layer at t and its layer draws it untouched (no fx, transform or opacity) */
+function plainBottomAt(item: Item, project: Project, t: number): boolean {
+  if ((item.opacity ?? 1) !== 1 || layerTransform(item.transform || {}) !== '') return false;
+  const hidden = new Set(project.tracks.filter((tr) => tr.hidden).map((tr) => tr.id));
+  for (const tr of [...project.tracks].reverse()) {
+    if (!VISUAL.has(tr.kind) || hidden.has(tr.id)) continue;
+    for (const it of project.items) {
+      if (it.track !== tr.id || !(it.kind === 'clip' || it.kind === 'media') || !isActive(it, t)) continue;
+      if (it.id !== item.id) return false;
+      const f = layerFrame(item.fx, t - item.start, item.duration, project, seedOf(item.id));
+      // overlays (dips, tints) sit above the content and are captured with the graphics, so they are fine
+      return f.opacity === 1 && !f.transform.trim() && !f.filter.trim() && !f.clipPath && !f.maskImage && f.blend === 'normal' && !f.chromatic;
+    }
+  }
+  return false;
+}
 /** clips that finished booting (render mode waits for all of them before the first frame) */
 export const clipReady = new Map<string, Promise<void>>();
 
@@ -260,8 +282,12 @@ function ClipFrame({ v, item, project, visible, onReady }: { v: number; item: It
       if (local < -0.5 || local > item.in + item.duration + 0.5) return;
       if (renderSync.enabled) {
         const id = ++ackSeq;
-        renderSync.waits.push(new Promise<void>((r) => { acks.set(id, r); setTimeout(r, 30000); })); // heavy WebGL frames render in software on export
-        post({ type: 'seek', t: Math.max(0, local), ack: id });
+        const hole = renderSync.allowHole && plainBottomAt(item, project, t);
+        renderSync.waits.push(new Promise<void>((r) => {
+          acks.set(id, (h) => { if (h) renderSync.holes.push({ ...h, item: item.id }); r(); });
+          setTimeout(r, 30000); // heavy WebGL frames render in software on export
+        }));
+        post({ type: 'seek', t: Math.max(0, local), ack: id, hole });
       } else post({ type: 'seek', t: Math.max(0, local) });
     };
     onT(time.get());
