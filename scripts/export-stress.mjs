@@ -57,6 +57,43 @@ function isDescendant(pid, root) {
   return false;
 }
 
+// ---- resource sampling: every process under the editor (node, render browser, ffmpeg), once a second ----
+const CLK = Number(execFileSync('getconf', ['CLK_TCK']).toString()) || 100;
+const kindOf = (comm) => /chrom|headless/i.test(comm) ? 'chrome' : /ffmpeg|ffprobe/.test(comm) ? 'ffmpeg' : /node|tsx/.test(comm) ? 'node' : 'other';
+const cpuSeen = new Map(); // pid → { kind, cpu }
+const peak = { rss: 0, threads: 0, procs: 0, rssBy: {}, threadsBy: {} };
+let cpuSamples = [], diskPeak = 0;
+function procs(root) {
+  const all = [];
+  for (const d of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(d)) continue;
+    try {
+      const st = fs.readFileSync(`/proc/${d}/stat`, 'utf8'); const i = st.lastIndexOf(') ');
+      const f = st.slice(i + 2).split(' ');
+      all.push({ pid: +d, ppid: +f[1], cpu: (+f[11] + +f[12]) / CLK, threads: +f[17], rss: +f[21] * 4096, comm: fs.readFileSync(`/proc/${d}/cmdline`, 'utf8').split('\0')[0] || st.slice(st.indexOf('(') + 1, i) });
+    } catch {}
+  }
+  const kids = new Map(); for (const p of all) { if (!kids.has(p.ppid)) kids.set(p.ppid, []); kids.get(p.ppid).push(p); }
+  const out = []; const walk = (pid) => { for (const c of kids.get(pid) || []) { out.push(c); walk(c.pid); } };
+  const self = all.find((p) => p.pid === root); if (self) out.push(self); walk(root);
+  return out;
+}
+function sample() {
+  if (!server?.pid) return;
+  const ps = procs(server.pid);
+  let rss = 0, th = 0; const rssBy = {}, thBy = {};
+  for (const p of ps) {
+    const k = kindOf(p.comm);
+    rss += p.rss; th += p.threads; rssBy[k] = (rssBy[k] || 0) + p.rss; thBy[k] = (thBy[k] || 0) + p.threads;
+    cpuSeen.set(p.pid, { kind: k, cpu: p.cpu });
+  }
+  peak.rss = Math.max(peak.rss, rss); peak.threads = Math.max(peak.threads, th); peak.procs = Math.max(peak.procs, ps.length);
+  for (const k in rssBy) peak.rssBy[k] = Math.max(peak.rssBy[k] || 0, rssBy[k]);
+  for (const k in thBy) peak.threadsBy[k] = Math.max(peak.threadsBy[k] || 0, thBy[k]);
+}
+function cpuBy() { const by = {}; let all = 0; for (const v of cpuSeen.values()) { by[v.kind] = (by[v.kind] || 0) + v.cpu; all += v.cpu; } return { all, by }; }
+function du(dir) { try { return Number(execFileSync('du', ['-sb', dir]).toString().split('\t')[0]); } catch { return 0; } }
+
 let result = { ok: false };
 const t0 = Date.now();
 try {
@@ -98,12 +135,16 @@ try {
   const job0 = await api('POST', '/api/export', { format: 'mp4', from: 0, to: D, name: 'stress' });
   let job = job0, lastLog = 0, lastKill = Date.now(), kills = 0, restarted = false, maxRss = 0;
   const xStart = Date.now();
+  const cpu0 = cpuBy();
+  const sampler = setInterval(() => { try { sample(); } catch {} }, 1000);
+  let lastDu = 0;
   while (true) {
     let st;
     try { st = await api('GET', '/api/state'); } catch { await sleep(1000); continue; }
     job = st.jobs.find((j) => j.id === job.id) || st.jobs.find((j) => j.status === 'running') || job;
     try { const rss = execFileSync('ps', ['-A', '-o', 'rss=']).toString().split('\n').reduce((n, x) => n + (+x || 0), 0) / 1024; maxRss = Math.max(maxRss, rss); } catch {}
-    if (Date.now() - lastLog > 15000) { lastLog = Date.now(); log(`${(job.progress * 100).toFixed(1)}% ${job.stage} (system RSS ${Math.round(maxRss)} MB peak)`); }
+    if (Date.now() - lastDu > 15000) { lastDu = Date.now(); diskPeak = Math.max(diskPeak, du(path.join(projDir, '.studio'))); }
+    if (Date.now() - lastLog > 15000) { lastLog = Date.now(); log(`${(job.progress * 100).toFixed(1)}% ${job.stage} (editor tree RSS ${Math.round(peak.rss / 2 ** 20)} MB peak, ${peak.threads} threads peak)`); }
     if (job.status !== 'running') break;
     if (KILL_EVERY && Date.now() - lastKill > KILL_EVERY * 1000) {
       lastKill = Date.now();
@@ -123,6 +164,19 @@ try {
     await sleep(1000);
   }
   const wall = (Date.now() - xStart) / 1000;
+  clearInterval(sampler); sample();
+  diskPeak = Math.max(diskPeak, du(path.join(projDir, '.studio')));
+  const cpu1 = cpuBy();
+  const MB = (b) => Math.round(b / 2 ** 20);
+  const bench = {
+    videoSeconds: D, clips: CH + 1, mediaFiles: CH, renderWorkers: Number(WORKERS), cpus: os.cpus().length,
+    renderSeconds: Math.round(wall), realtimeFactor: +(wall / D).toFixed(2),
+    peakRamMB: MB(peak.rss), peakRamByMB: Object.fromEntries(Object.entries(peak.rssBy).map(([k, v]) => [k, MB(v)])),
+    peakThreads: peak.threads, peakThreadsBy: peak.threadsBy, peakProcesses: peak.procs,
+    cpuSeconds: Math.round(cpu1.all - cpu0.all), avgCoresBusy: +((cpu1.all - cpu0.all) / wall).toFixed(2),
+    cpuSecondsBy: Object.fromEntries(Object.entries(cpu1.by).map(([k, v]) => [k, Math.round(v - (cpu0.by[k] || 0))])),
+    peakCacheDiskMB: MB(diskPeak),
+  };
   if (job.status !== 'done') throw new Error(`export ${job.status}: ${job.error}`);
   const out = path.join(projDir, job.output);
   const pr = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-count_packets', '-show_entries', 'stream=codec_type,nb_read_packets:format=duration', '-of', 'json', out]).toString());
@@ -147,7 +201,7 @@ try {
     notBlack: black === 0,
     exactFrames: wrong === 0,
   };
-  result = { ok: Object.values(checks).every(Boolean), checks, seconds: D, frames: Number(vid?.nb_read_packets), expectFrames, black, wrongFrames: wrong, wrongAt,
+  result = { ok: Object.values(checks).every(Boolean), checks, bench, seconds: D, frames: Number(vid?.nb_read_packets), expectFrames, black, wrongFrames: wrong, wrongAt,
     wallSeconds: Math.round(wall), fps: +(expectFrames / wall).toFixed(2), browserKills: kills, restarted, peakSystemRssMB: Math.round(maxRss), file: out };
 } catch (e) {
   result = { ok: false, error: String(e?.message || e) };
