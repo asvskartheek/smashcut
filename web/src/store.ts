@@ -142,12 +142,6 @@ export function setRate(r: number) {
   if (getState().playing) { p0 = playhead; t0 = performance.now(); }
   setState({ rate });
 }
-/** next speed up (fast forward): 1 → 1.5 → 2 → 4 → 8 → 1; starts playback when paused */
-export function fastForward() {
-  const s = getState();
-  if (!s.playing) { setRate(s.rate > 1 ? s.rate : 2); play(); return; }
-  setRate(RATES.find((r) => r > s.rate) ?? 1);
-}
 /** jump by seconds (clamped to the edit), keeps playing if it was */
 export function skip(sec: number) {
   const s = getState();

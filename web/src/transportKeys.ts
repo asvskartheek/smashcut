@@ -1,10 +1,10 @@
 import { useEffect } from 'react';
-import { getState, togglePlay, pause, seek, skip, fastForward, setRate, projectEnd, time } from './store';
+import { getState, togglePlay, seek, skip, projectEnd, time } from './store';
 
 /**
  * Playback keys, in every editor view (story, edit, board):
- *   Space play/pause · → / ← jump 10 s · ⇧→ / ⇧← jump 20 s · . / , one frame · Alt+→ / Alt+← one frame
- *   L fast forward (1.5× → 2× → 4× → 8×) · K pause at normal speed · J back 10 s · Home / End
+ *   Space play/pause · → / ← jump 10 s · ⇧→ / ⇧← jump 20 s · . / , or Alt+→ / Alt+← one frame · Home / End
+ *   (fast forward: the speed button next to play)
  */
 export function useTransportKeys() {
   useEffect(() => {
@@ -26,9 +26,6 @@ export function useTransportKeys() {
         if (e.altKey) frame(dir); else skip(dir * (e.shiftKey ? 20 : 10));
       } else if (k === '.' || k === '>') { e.preventDefault(); frame(1); }
       else if (k === ',' || k === '<') { e.preventDefault(); frame(-1); }
-      else if (k.toLowerCase() === 'l' && !e.altKey) { e.preventDefault(); fastForward(); }
-      else if (k.toLowerCase() === 'k' && !e.altKey) { e.preventDefault(); pause(); setRate(1); }
-      else if (k.toLowerCase() === 'j' && !e.altKey) { e.preventDefault(); skip(-10); }
       else if (k === 'Home') { e.preventDefault(); seek(0); }
       else if (k === 'End') { e.preventDefault(); seek(projectEnd(st.project)); }
     };

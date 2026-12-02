@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DesignSystem, Item, Project, Scene, Task } from '../../../shared/types';
 import { useStore, actions, seek, setState, getState, fmtTime, api, projectBase, fmtShort } from '../store';
+import { loadThumb } from '../imgQueue';
 import { withContext } from './Chat';
 import { Icon } from './Icon';
 import { t, tn } from '../i18n';
@@ -342,10 +343,7 @@ function StoryCard({ s, n, project, active }: { s: Seg; n: number; project: Proj
   useEffect(() => {
     if (!src) { setShown(null); return; }
     setLoading(true);
-    const img = new Image();
-    img.onload = () => { setShown(src); setLoading(false); };
-    img.onerror = () => setLoading(false);
-    img.src = src;
+    return loadThumb(src, () => { setShown(src); setLoading(false); }, () => setLoading(false));
   }, [src]);
   const fps = project.fps;
   return (

@@ -31,6 +31,7 @@ export async function runOk(cmd: string, args: string[], opts: Parameters<typeof
  * thumbnail / preview / frame request used to block the server.
  */
 const dirHashes = new Map<string, { sig: string; hash: string }>();
+const HASH_READ_MAX = 4 * 1024 * 1024;
 export function hashDir(dir: string, extra = ''): string {
   const files: { rel: string; abs: string }[] = [];
   const sig = crypto.createHash('sha1');
@@ -55,7 +56,16 @@ export function hashDir(dir: string, extra = ''): string {
   let hit = dirHashes.get(key);
   if (!hit || hit.sig !== s) {
     const h = crypto.createHash('sha1');
-    for (const f of files) { h.update(f.rel); try { h.update(fs.readFileSync(f.abs)); } catch {} }
+    for (const f of files) {
+      h.update(f.rel);
+      try {
+        // big files (videos, image sequences, audio stems inside a clip) are keyed by size + mtime, never read:
+        // hashing gigabytes synchronously froze the server for seconds on every storyboard thumbnail
+        const st = fs.statSync(f.abs);
+        if (st.size > HASH_READ_MAX) h.update(`\0big:${st.size}:${st.mtimeMs}`);
+        else h.update(fs.readFileSync(f.abs));
+      } catch {}
+    }
     h.update(extra);
     hit = { sig: s, hash: h.digest('hex').slice(0, 16) };
     dirHashes.set(key, hit);

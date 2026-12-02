@@ -234,12 +234,12 @@ function Transport({ project }: { project: Project }) {
   );
 }
 
-/** fast forward: click cycles 1× → 1.5× → 2× → 4× → 8× (L); right-click / ⇧-click back to 1× */
+/** fast forward: click cycles 1× → 1.5× → 2× → 4× → 8× → 1×; right-click / ⇧-click back to 1× */
 export function SpeedButton() {
   const rate = useStore((s) => s.rate);
   const next = RATES.find((r) => r > rate) ?? 1;
   return (
-    <button className={'speed-btn mono' + (rate !== 1 ? ' on' : '')} title={t('Playback speed — click for {next}× (L fast forward, K normal)', { next })}
+    <button className={'speed-btn mono' + (rate !== 1 ? ' on' : '')} title={t('Playback speed — click for {next}× (right-click: normal)', { next })}
       onClick={(e) => setRate(e.shiftKey ? 1 : next)} onContextMenu={(e) => { e.preventDefault(); setRate(1); }}>{rate}×</button>
   );
 }

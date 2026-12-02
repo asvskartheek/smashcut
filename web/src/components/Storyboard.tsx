@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { Project, Scene, Task, Reference } from '../../../shared/types';
 import { useStore, setState, getState, actions, seek, fmtTime, pfile } from '../store';
+import { loadThumb } from '../imgQueue';
 import { t, tn } from '../i18n';
 import { Icon } from './Icon';
 import { HeroComposer } from './HeroComposer';
@@ -95,9 +96,7 @@ function SceneCard({ sc, n, project, selected, agent }: { sc: Scene; n: number; 
   const [shown, setShown] = useState<string | null>(null);
   useEffect(() => {
     if (!src) { setShown(null); return; }
-    const img = new Image();
-    img.onload = () => setShown(src);
-    img.src = src;
+    return loadThumb(src, () => setShown(src));
   }, [src]);
   const refCount = useStore((s) => s.references.filter((r) => r.sceneIds?.includes(sc.id)).length);
   const tone = statusTone(sc);

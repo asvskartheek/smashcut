@@ -1252,5 +1252,5 @@
   "How long it plays (s)": "Сколько длится (с)",
   "Back 10 s (←) · 20 s (⇧←)": "Назад на 10 с (←) · 20 с (⇧←)",
   "Forward 10 s (→) · 20 s (⇧→)": "Вперёд на 10 с (→) · 20 с (⇧→)",
-  "Playback speed — click for {next}× (L fast forward, K normal)": "Скорость воспроизведения — нажмите для {next}× (L перемотка вперёд, K обычная)"
+  "Playback speed — click for {next}× (right-click: normal)": "Скорость воспроизведения — нажмите для {next}× (правый клик: обычная)"
 }
