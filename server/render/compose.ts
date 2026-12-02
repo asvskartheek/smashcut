@@ -298,8 +298,12 @@ export function planSegments(kinds: FrameKind[], len: number, directLen: number,
 const prof = { seek: 0, grab: 0, write: 0, n: 0, bytes: 0, holes: 0 };
 /** a page segment whose frames switch between footage holes and full captures more often than this stops trying holes */
 const MAX_PART_FLIPS = 12;
-/** longest part of a page segment (seconds): what a crashed page's retry has to render again at most */
-const PART_S = 4;
+/**
+ * longest part of a page segment (seconds). A crash keeps the open part's frames anyway, and every new part of a
+ * footage hole / overlay segment restarts an ffmpeg that decodes from the previous keyframe (4 s parts cost ~15 %
+ * throughput), so parts only end where their kind changes.
+ */
+const PART_S = 60;
 
 export async function exportRange(o: ExportOptions & { from: number; to: number; name: string }, progress: (stage: string, p: number, params?: Record<string, string | number>) => void = () => {}, signal: { aborted: boolean; kill?: () => void; pages?: Set<{ close: () => Promise<void> }> } = { aborted: false }): Promise<string> {
   const store = cur();
