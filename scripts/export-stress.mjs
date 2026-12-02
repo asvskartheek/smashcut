@@ -26,8 +26,14 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 19)}]`, ...a);
 
-async function api(method, url, body) {
-  const r = await fetch(BASE + url, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+async function api(method, url, body, tries = 3) {
+  let r;
+  try {
+    r = await fetch(BASE + url, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  } catch (e) {
+    if (tries > 1 && server?.exitCode == null && server?.signalCode == null) { await sleep(2000); return api(method, url, body, tries - 1); }
+    throw new Error(`${method} ${url}: ${e.message} (${e.cause?.code || e.cause?.message || 'no cause'}; editor ${server?.exitCode != null || server?.signalCode ? `exited ${server.exitCode ?? server.signalCode}` : 'running'})`);
+  }
   const j = await r.json().catch(() => null);
   if (!r.ok) throw new Error(`${method} ${url}: ${r.status} ${JSON.stringify(j)}`);
   return j;
@@ -44,7 +50,10 @@ function startServer() {
   });
   server.stdout.on('data', (d) => (serverLog += d));
   server.stderr.on('data', (d) => (serverLog += d));
+  const me = server;
+  server.on('exit', (code, sig) => { serverLog += `\n[editor exited: ${code ?? sig}]\n`; if (me === server && !stopping) log(`editor exited unexpectedly: ${code ?? sig}`); });
 }
+let stopping = false;
 async function waitServer() { for (let i = 0; i < 240; i++) { try { if ((await (await fetch(BASE + '/api/state')).json()).project) return; } catch {} await sleep(500); } throw new Error('server did not start'); }
 function browserPids() {
   try { return execFileSync('pgrep', ['-f', `headless|chrom`]).toString().trim().split('\n').map(Number).filter((p) => p && isDescendant(p, server.pid)); } catch { return []; }
@@ -97,19 +106,22 @@ function du(dir) { try { return Number(execFileSync('du', ['-sb', dir]).toString
 let result = { ok: false };
 const t0 = Date.now();
 try {
-  startServer();
-  await waitServer();
-  const p = await api('GET', '/api/project');
   // footage: a moving test pattern with a burnt-in timecode, long-GOP 1080p at a documentary-like bitrate, with audio
   const chapterLen = D / CH;
   log(`making ${CH}× ${chapterLen.toFixed(0)} s of 1080p footage at ${BITRATE}…`);
-  const media = path.join(projDir, 'media');
+  const media = path.join(tmp, 'footage');
   fs.mkdirSync(media, { recursive: true });
   for (let c = 0; c < CH; c++) {
     // brightness = 20 + (frame number × 7 mod 210): every output frame can be checked against the exact source frame
     execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `nullsrc=s=192x108:r=30:d=${chapterLen + 2},geq=lum='20+mod(N*7\\,210)':cb=128:cr=128,scale=1920:1080,noise=alls=10:allf=t`, '-f', 'lavfi', '-i', `sine=f=${300 + c * 110}:d=${chapterLen + 2}`,
       '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', BITRATE, '-g', '250', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', path.join(media, `chapter${c}.mp4`)]);
   }
+  startServer();
+  await waitServer();
+  const p = await api('GET', '/api/project');
+  // move the footage into the project (same filesystem: a rename)
+  fs.mkdirSync(path.join(projDir, 'media'), { recursive: true });
+  for (let c = 0; c < CH; c++) fs.renameSync(path.join(media, `chapter${c}.mp4`), path.join(projDir, 'media', `chapter${c}.mp4`));
   // one chapter clip per chapter: a full-frame <video> of that chapter's footage + a title on top
   for (let c = 0; c < CH; c++) {
     const id = `chapter${c}`;
@@ -140,7 +152,7 @@ try {
   let lastDu = 0;
   while (true) {
     let st;
-    try { st = await api('GET', '/api/state'); } catch { await sleep(1000); continue; }
+    try { st = await api('GET', '/api/state'); } catch (e) { if (!stopping && (server.exitCode != null || server.signalCode)) throw e; await sleep(1000); continue; }
     job = st.jobs.find((j) => j.id === job.id) || st.jobs.find((j) => j.status === 'running') || job;
     try { const rss = execFileSync('ps', ['-A', '-o', 'rss=']).toString().split('\n').reduce((n, x) => n + (+x || 0), 0) / 1024; maxRss = Math.max(maxRss, rss); } catch {}
     if (Date.now() - lastDu > 15000) { lastDu = Date.now(); diskPeak = Math.max(diskPeak, du(path.join(projDir, '.studio'))); }
@@ -154,9 +166,9 @@ try {
     if (RESTART_AT && !restarted && Date.now() - xStart > RESTART_AT * 1000) {
       restarted = true;
       log('chaos: killing the editor mid-export and starting it again');
-      server.kill('SIGKILL'); for (const pid of browserPids()) try { process.kill(pid, 'SIGKILL'); } catch {}
+      stopping = true; server.kill('SIGKILL'); for (const pid of browserPids()) try { process.kill(pid, 'SIGKILL'); } catch {}
       await sleep(1000);
-      startServer(); await waitServer();
+      stopping = false; startServer(); await waitServer();
       await api('POST', '/api/export/resume', {}).catch(() => null);
       const st2 = await api('GET', '/api/state');
       job = st2.jobs.find((j) => j.status === 'running') || job;
@@ -189,7 +201,7 @@ try {
   // reference: the same patch of every source frame, decoded the same way (the generator itself can repeat a frame)
   const ref = [];
   for (let c = 0; c < CH; c++) {
-    const sb = execFileSync('ffmpeg', ['-v', 'error', '-i', path.join(media, `chapter${c}.mp4`), '-frames:v', String(chFrames + 1), '-vf', `scale=${W}:${H}:flags=area`, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { maxBuffer: 1 << 30 });
+    const sb = execFileSync('ffmpeg', ['-v', 'error', '-i', path.join(projDir, 'media', `chapter${c}.mp4`), '-frames:v', String(chFrames + 1), '-vf', `scale=${W}:${H}:flags=area`, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { maxBuffer: 1 << 30 });
     ref.push(Array.from({ length: Math.floor(sb.length / fsz) }, (_, k) => patch(sb, k)));
   }
   let wrong = 0, black = 0; const wrongAt = [];
@@ -215,6 +227,7 @@ try {
 } finally {
   console.log(JSON.stringify(result, null, 2));
   const outArg = arg('--json'); if (outArg) { fs.writeFileSync(outArg, JSON.stringify(result, null, 2)); fs.writeFileSync(outArg.replace(/\.json$/, '') + '.server.log', serverLog); }
+  stopping = true;
   server?.kill('SIGKILL');
   await sleep(500);
   if (!process.argv.includes('--keep')) fs.rmSync(tmp, { recursive: true, force: true });
