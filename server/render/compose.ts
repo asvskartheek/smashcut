@@ -293,6 +293,8 @@ export function planSegments(kinds: FrameKind[], len: number, directLen: number,
 const prof = { seek: 0, grab: 0, write: 0, n: 0, bytes: 0, holes: 0 };
 /** a page segment whose frames switch between footage holes and full captures more often than this stops trying holes */
 const MAX_PART_FLIPS = 12;
+/** longest part of a page segment (seconds): what a crashed page's retry has to render again at most */
+const PART_S = 4;
 
 export async function exportRange(o: ExportOptions & { from: number; to: number; name: string }, progress: (stage: string, p: number, params?: Record<string, string | number>) => void = () => {}, signal: { aborted: boolean; kill?: () => void; pages?: Set<{ close: () => Promise<void> }> } = { aborted: false }): Promise<string> {
   const store = cur();
@@ -422,7 +424,7 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
   let done = 0;
   let failed: Error | null = null;
   const report = () => progress(N > 1 ? 'frames {done}/{total} (motion blur ×{n})' : 'frames {done}/{total}', 0.04 + 0.92 * (done / total), { done, total, n: N });
-  const renderSegment = async (i: number, attempt = 0): Promise<void> => {
+  const renderSegment = async (i: number, attempt = 0, keep?: { parts: string[]; next: number; tries: number }): Promise<void> => {
     const sg = segs[i];
     const { a, b } = sg;
     if (existingSeg(i)) { done += (b - a) * N; report(); return; }
@@ -446,7 +448,11 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
     // a page segment is written as parts: a run of frames whose footage comes from a clip's hidden video ("hole",
     // footage decoded by ffmpeg under the page's alpha capture) and runs of ordinary frames each get their own encoder;
     // a hole run continues while the footage advances one frame per frame. The parts are joined into the segment.
-    const parts: string[] = [];
+    // A part is also closed every PART_S seconds: when the page dies (crashed or killed browser, hung frame) the retry
+    // keeps the finished parts and resumes after them instead of rendering the whole segment again.
+    const parts: string[] = keep ? [...keep.parts] : [];
+    const startJ = keep?.next ?? a * N;
+    let committed = startJ;
     type Part = { enc: ReturnType<typeof startEncoder>; hole: HoleInfo | null; n: number };
     let cur = null as Part | null;
     let flips = 0;
@@ -466,7 +472,7 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
     let hung = false;
     try {
       await withRenderer(manifestId, { width: p.width, height: p.height }, async (seek, grab) => {
-        for (let j = a * N; j < b * N; j++) {
+        for (let j = startJ; j < b * N; j++) {
           check();
           arm();
           const t0 = PROFILE ? performance.now() : 0;
@@ -477,8 +483,9 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
           if (PROFILE && !hole && holeOn && prof.n % 150 === 0) console.log(`  [profile] frame ${j}: no footage hole (clip says ${lastWhy || 'n/a'})`);
           const t1 = PROFILE ? performance.now() : 0;
           const same = cur && (hole ? !!cur.hole && cur.hole.src === hole.src && cur.hole.fit === hole.fit && Math.abs(hole.t - (cur.hole.t + cur.n / fps)) < 0.25 / fps : !cur.hole);
-          if (!same) {
-            if (cur) { await cur.enc.finish(); flips++; }
+          const rotate = !!cur && same && cur.n >= Math.round(PART_S * fps * N) && j % N === 0;
+          if (!same || rotate) {
+            if (cur) { await cur.enc.finish(); committed = j; if (!rotate) flips++; }
             const f = `${segBase(i)}.p${String(parts.length).padStart(3, '0')}.mkv`;
             parts.push(f);
             cur = { enc: startEncoder(f, sg, undefined, hole && hf ? { file: hf, t: hole.t, fit: hole.fit } : undefined), hole, n: 0 };
@@ -500,21 +507,28 @@ export async function exportRange(o: ExportOptions & { from: number; to: number;
       else await joinParts(parts, file);
     } catch (e) {
       if (watchdog) clearTimeout(watchdog);
-      (cur as Part | null)?.enc.kill();
-      for (const f of parts) fs.rmSync(f, { force: true });
-      done -= rendered;
+      const open = cur as Part | null;
+      open?.enc.kill();
+      // finished parts stay (the retry resumes after them); only the open part's frames are lost
+      const kept = parts.slice(0, open ? parts.length - 1 : parts.length);
+      done -= rendered - (committed - startJ);
       report();
+      const progressed = committed > startJ;
+      const tries = (keep?.tries ?? 0) + 1;
+      if (signal.aborted || (e as Error).message === 'cancelled' || failed || (!progressed && attempt >= SEGMENT_ATTEMPTS - 1) || tries >= 40) for (const f of parts) fs.rmSync(f, { force: true });
       if (signal.aborted) throw new Error('cancelled'); // the page was closed by cancel
-      if ((e as Error).message === 'cancelled' || failed || attempt >= SEGMENT_ATTEMPTS - 1) {
+      if ((e as Error).message === 'cancelled' || failed || (!progressed && attempt >= SEGMENT_ATTEMPTS - 1) || tries >= 40) {
         throw new Error(`segment ${i + 1}/${segs.length} (${(from + a / fps).toFixed(1)}–${(from + b / fps).toFixed(1)} s) failed ${attempt + 1}×: ${hung ? 'a frame hung for ' + FRAME_TIMEOUT_MS / 1000 + ' s' : (e as Error).message}`);
       }
       if (format === 'mp4' && h264 !== 'x264' && /ffmpeg failed/.test((e as Error).message)) {
         console.warn(`  export: ${h264} encoder failed, continuing on x264`);
         h264 = 'x264'; segCodec = mp4Codec();
       }
-      console.warn(`  export: segment ${i + 1}/${segs.length} failed (${hung ? 'hung frame' : String((e as Error).message).split('\n')[0]}), retrying (${attempt + 2}/${SEGMENT_ATTEMPTS})`);
-      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
-      return renderSegment(i, attempt + 1);
+      // an attempt that finished a part made progress: it does not count against the segment's attempts
+      const next = progressed ? attempt : attempt + 1;
+      console.warn(`  export: segment ${i + 1}/${segs.length} failed (${hung ? 'hung frame' : String((e as Error).message).split('\n')[0]}), ${progressed ? `resuming at frame ${Math.floor(committed / N)}` : `retrying (${next + 1}/${SEGMENT_ATTEMPTS})`}`);
+      await new Promise((r) => setTimeout(r, 1000 * (next + 1)));
+      return renderSegment(i, next, { parts: kept, next: committed, tries });
     } finally { manifests.delete(manifestId); if (page) signal.pages?.delete(page); }
   };
   /** parts of one segment → the segment file (stream copy) */
