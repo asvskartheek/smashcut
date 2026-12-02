@@ -214,7 +214,7 @@ try {
   console.error(serverLog.slice(-4000));
 } finally {
   console.log(JSON.stringify(result, null, 2));
-  const outArg = arg('--json'); if (outArg) fs.writeFileSync(outArg, JSON.stringify(result, null, 2));
+  const outArg = arg('--json'); if (outArg) { fs.writeFileSync(outArg, JSON.stringify(result, null, 2)); fs.writeFileSync(outArg.replace(/\.json$/, '') + '.server.log', serverLog); }
   server?.kill('SIGKILL');
   await sleep(500);
   if (!process.argv.includes('--keep')) fs.rmSync(tmp, { recursive: true, force: true });
