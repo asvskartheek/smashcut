@@ -8,6 +8,7 @@
 // Run: node scripts/export-stress.mjs [--minutes 3] [--chapters 3] [--workers 2] [--bitrate 20M] [--kill-browser 40]
 //   --kill-browser N  SIGKILLs the render browser every N seconds during the export (crash recovery must cope)
 //   --restart-at S    kills the whole editor S seconds into the export, restarts it and lets the export resume
+//   --resume DIR      continues the export of a killed run whose sandbox DIR was left behind (same --minutes/--chapters)
 // Needs the web UI built (npm run build:web). Exit code 0 only if the output passes every check.
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -20,7 +21,9 @@ const arg = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? proces
 const MIN = Number(arg('--minutes', 3)), CH = Number(arg('--chapters', 3)), WORKERS = arg('--workers', '2');
 const BITRATE = arg('--bitrate', '20M'), KILL_EVERY = Number(arg('--kill-browser', 0)), RESTART_AT = Number(arg('--restart-at', 0));
 const D = Math.round(MIN * 60);
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'smashcut-stress-'));
+// --resume DIR: pick up an export from a run that was killed (sandbox left behind), from its checkpointed chunks
+const RESUME = arg('--resume');
+const tmp = RESUME || fs.mkdtempSync(path.join(os.tmpdir(), 'smashcut-stress-'));
 const PORT = 5400 + Math.floor(Math.random() * 400);
 const BASE = `http://127.0.0.1:${PORT}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -108,6 +111,17 @@ const t0 = Date.now();
 try {
   // footage: a moving test pattern with a burnt-in timecode, long-GOP 1080p at a documentary-like bitrate, with audio
   const chapterLen = D / CH;
+  let job0, p;
+  if (RESUME) {
+    startServer();
+    await waitServer();
+    p = await api('GET', '/api/project');
+    await api('POST', '/api/export/resume', {}).catch(() => null);
+    const st = await api('GET', '/api/state');
+    job0 = st.jobs.find((j) => j.status === 'running');
+    if (!job0) throw new Error('nothing to resume');
+    log(`resumed export at ${(job0.progress * 100).toFixed(1)}%`);
+  } else {
   log(`making ${CH}× ${chapterLen.toFixed(0)} s of 1080p footage at ${BITRATE}…`);
   const media = path.join(tmp, 'footage');
   fs.mkdirSync(media, { recursive: true });
@@ -118,7 +132,7 @@ try {
   }
   startServer();
   await waitServer();
-  const p = await api('GET', '/api/project');
+  p = await api('GET', '/api/project');
   // move the footage into the project (same filesystem: a rename)
   fs.mkdirSync(path.join(projDir, 'media'), { recursive: true });
   for (let c = 0; c < CH; c++) fs.renameSync(path.join(media, `chapter${c}.mp4`), path.join(projDir, 'media', `chapter${c}.mp4`));
@@ -144,7 +158,8 @@ try {
   await api('POST', '/api/items', { kind: 'clip', ref: 'overlay', start: 0, duration: D });
   log(`timeline ready: ${D} s, ${p.width}x${p.height}@${p.fps}, ${WORKERS} render workers`);
 
-  const job0 = await api('POST', '/api/export', { format: 'mp4', from: 0, to: D, name: 'stress' });
+  job0 = await api('POST', '/api/export', { format: 'mp4', from: 0, to: D, name: 'stress' });
+  }
   let job = job0, lastLog = 0, lastKill = Date.now(), kills = 0, restarted = false, maxRss = 0;
   const xStart = Date.now();
   const cpu0 = cpuBy();
