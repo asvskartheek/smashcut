@@ -216,12 +216,13 @@ try {
   // reference: the same patch of every source frame, decoded the same way (the generator itself can repeat a frame)
   const ref = [];
   for (let c = 0; c < CH; c++) {
-    const sb = execFileSync('ffmpeg', ['-v', 'error', '-i', path.join(projDir, 'media', `chapter${c}.mp4`), '-frames:v', String(chFrames + 1), '-vf', `scale=${W}:${H}:flags=area`, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { maxBuffer: 1 << 30 });
+    const sb = execFileSync('ffmpeg', ['-v', 'error', '-i', path.join(projDir, 'media', `chapter${c}.mp4`), '-frames:v', String(chFrames + 2), '-vf', `scale=${W}:${H}:flags=area`, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { maxBuffer: 1 << 30 });
     ref.push(Array.from({ length: Math.floor(sb.length / fsz) }, (_, k) => patch(sb, k)));
   }
   let wrong = 0, black = 0; const wrongAt = [];
   for (let k = 0; k < nOut; k++) {
-    const got = patch(raw, k), c = Math.min(CH - 1, Math.floor(k / chFrames)), local = k - c * chFrames;
+    // by time, not by a rounded frames-per-chapter: chapters need not be a whole number of frames long
+    const t = k / p.fps, c = Math.min(CH - 1, Math.floor(t / chapterLen + 1e-9)), local = Math.floor((t - c * chapterLen) * p.fps + 1e-6);
     const want = ref[c][Math.min(local, ref[c].length - 1)];
     if (got < 12) black++;
     const rc = ref[c], li = Math.min(local, rc.length - 1), d = Math.abs(got - want);
