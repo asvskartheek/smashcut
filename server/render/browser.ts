@@ -101,6 +101,18 @@ export function ensureBrowser(): Promise<BrowserInfo> {
 }
 
 let browserP: Promise<Browser> | null = null;
+// a browser that has served many pages is retired: new pages go to a fresh one, the old one closes once its last
+// page is done. Chromium's browser process grows over thousands of contexts (an hour-long export opens hundreds),
+// and a fresh process also drops whatever a crashed renderer left behind.
+const RECYCLE_PAGES = Number(process.env.STUDIO_BROWSER_RECYCLE) || 60;
+let liveBrowser: Browser | null = null;
+const usage = new WeakMap<Browser, { pages: number; active: number; retired: boolean }>();
+function useOf(b: Browser) { let u = usage.get(b); if (!u) usage.set(b, (u = { pages: 0, active: 0, retired: false })); return u; }
+function retire(b: Browser) {
+  const u = useOf(b);
+  if (!u.retired) { u.retired = true; if (liveBrowser === b) { browserP = null; liveBrowser = null; } }
+  if (u.active === 0) b.close().catch(() => {});
+}
 export function getBrowser(): Promise<Browser> {
   if (!browserP) {
     browserP = (async () => {
@@ -113,7 +125,8 @@ export function getBrowser(): Promise<Browser> {
           '--disable-sync', '--disable-breakpad', '--disable-domain-reliability', '--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,CalculateNativeWinOcclusion'],
       });
     })();
-    browserP.then((b) => { lastLaunchError = null; b.on('disconnected', () => { browserP = null; }); })
+    const p = browserP;
+    p.then((b) => { lastLaunchError = null; if (browserP === p) liveBrowser = b; b.on('disconnected', () => { if (liveBrowser === b) { browserP = null; liveBrowser = null; } }); })
       .catch((e) => { lastLaunchError = String(e?.message || e).split('\n').slice(0, 6).join('\n'); browserP = null; });
   }
   return browserP;
@@ -131,7 +144,7 @@ function scheduleIdleClose() {
     if (sem.active > 0 || !browserP) return;
     const b = await browserP.catch(() => null);
     if (sem.active > 0) return;
-    browserP = null;
+    browserP = null; liveBrowser = null;
     await b?.close().catch(() => {});
   }, IDLE_CLOSE_MS);
   idleTimer.unref?.();
@@ -160,39 +173,54 @@ export const renderLoad = () => sem.active + sem.waiting;
  * ("Unable to capture screenshot", crashed target — e.g. after many software-WebGL frames), the browser is
  * relaunched and fn runs once more on a new page.
  */
-export async function withPage<T>(viewport: { width: number; height: number }, fn: (page: Page, errors: string[]) => Promise<T>): Promise<T> {
-  try {
-    return await withPageOnce(viewport, fn);
-  } catch (e) {
-    const msg = String((e as Error)?.message);
-    const broken = /Unable to capture screenshot|Target crashed|Page crashed/i.test(msg);
-    const transient = /Target page, context or browser has been closed|Browser has been closed|Failed to create browser context|Target closed/i.test(msg);
-    if (!broken && !transient) throw e;
-    const b = await browserP?.catch(() => null);
-    // relaunch only a broken or dead browser — relaunching a live one would kill every other render running on it
-    if (broken || !b?.isConnected()) {
-      if (browserP && (await browserP.catch(() => null)) === b) browserP = null;
-      b?.close().catch(() => {});
-    } else {
-      await new Promise((r) => setTimeout(r, 250));
+export async function withPage<T>(viewport: { width: number; height: number }, fn: (page: Page, errors: string[]) => Promise<T>, o: { retries?: number } = {}): Promise<T> {
+  const retries = o.retries ?? 1;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await withPageOnce(viewport, fn);
+    } catch (e) {
+      const msg = String((e as Error)?.message);
+      const broken = /Unable to capture screenshot|Target crashed|Page crashed/i.test(msg);
+      const transient = /Target page, context or browser has been closed|Browser has been closed|Failed to create browser context|Target closed|browser has disconnected/i.test(msg);
+      if ((!broken && !transient) || attempt >= retries) throw e;
+      const b = await browserP?.catch(() => null);
+      // relaunch only a broken or dead browser — relaunching a live one would kill every other render running on it
+      if (b && (broken || !b.isConnected())) retire(b);
+      await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
     }
-    return withPageOnce(viewport, fn);
   }
+}
+
+/** a browser call that must settle: a SIGKILLed browser has left launch / newContext / close pending forever */
+function bounded<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let t: NodeJS.Timeout;
+  return Promise.race([p, new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error(`${what} timed out — Target page, context or browser has been closed`)), ms); })]).finally(() => clearTimeout(t));
 }
 
 async function withPageOnce<T>(viewport: { width: number; height: number }, fn: (page: Page, errors: string[]) => Promise<T>): Promise<T> {
   await sem.acquire();
   let ctx: Awaited<ReturnType<Browser['newContext']>> | undefined;
+  let used: Browser | undefined;
   try {
-    const b = await getBrowser();
-    ctx = await b.newContext({ viewport, deviceScaleFactor: 1 });
-    const page = await ctx.newPage();
+    let b = await bounded(getBrowser(), 200_000, 'browser launch');
+    if (useOf(b).retired || !b.isConnected()) { if (liveBrowser === b) { browserP = null; liveBrowser = null; } b = await bounded(getBrowser(), 200_000, 'browser launch'); }
+    const u = useOf(b);
+    u.pages++; u.active++;
+    used = b;
+    const ctxP = b.newContext({ viewport, deviceScaleFactor: 1 });
+    ctx = await bounded(ctxP, 30_000, 'newContext').catch((e) => { ctxP.then((c) => c.close().catch(() => {}), () => {}); throw e; });
+    const page = await bounded(ctx.newPage(), 30_000, 'newPage');
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(e.message));
     page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
     return await fn(page, errors);
   } finally {
-    await ctx?.close().catch(() => {});
+    if (ctx) await bounded(ctx.close(), 15_000, 'context close').catch(() => {});
+    if (used) {
+      const u = useOf(used);
+      u.active--;
+      if (u.retired || u.pages >= RECYCLE_PAGES) retire(used);
+    }
     sem.release();
   }
 }

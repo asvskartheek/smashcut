@@ -8,10 +8,10 @@ const isImage = (f: string) => /\.(png|jpe?g|webp|gif|svg)$/i.test(f);
 
 /**
  * Render mode: the same Player composes export frames in headless Chromium.
- * Video comes from pre-extracted JPEG frames instead of <video>; every layer reports when the
+ * Video comes from frames the editor decodes with ffmpeg (/api/render/vframe) instead of <video>; every layer reports when the
  * current time is fully painted (clip iframes ack their seek, images decode).
  */
-export interface RenderFrames { [itemId: string]: { base: string; srcIn: number; fps: number; count: number } }
+export interface RenderFrames { [itemId: string]: { src: string; fps: number; w: number; h: number } }
 export const renderSync = { enabled: false, waits: [] as Promise<unknown>[] };
 
 /** Layered preview: media, sandboxed <iframe> per clip, audio — all slaved to one clock, with transitions/effects/masks. */
@@ -172,7 +172,7 @@ function ImageLayer({ item }: { item: Item }) {
   return <img ref={ref} className="layer" src={src} style={mediaStyle(item)} alt="" />;
 }
 
-/** render mode: show the pre-extracted JPEG frame for the current time */
+/** render mode: show the frame for the current time, decoded by the editor (sequential ffmpeg stream per footage file) */
 function FrameSeqLayer({ item, seq }: { item: Item; seq?: RenderFrames[string] }) {
   const ref = useRef<HTMLImageElement>(null);
   useEffect(() => {
@@ -181,8 +181,7 @@ function FrameSeqLayer({ item, seq }: { item: Item; seq?: RenderFrames[string] }
       const el = ref.current;
       if (!el || !isActive(item, t)) return;
       const local = t - item.start + item.in;
-      const k = Math.max(0, Math.min(seq.count - 1, Math.round((local - seq.srcIn) * seq.fps)));
-      const src = `${seq.base}/${String(k + 1).padStart(6, '0')}.jpg`;
+      const src = `/api/render/vframe?src=${encodeURIComponent(seq.src)}&t=${Math.max(0, local).toFixed(4)}&w=${seq.w}&h=${seq.h}&r=${seq.fps}`;
       if (el.getAttribute('src') !== src) {
         el.setAttribute('src', src);
         renderSync.waits.push(el.decode().catch(() => {}));
